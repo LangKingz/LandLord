@@ -1,0 +1,81 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background: transparent !important;
+    overflow: visible !important;
+    user-select: none;
+    -webkit-user-select: none;
+    pointer-events: none;
+    font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+}
+
+/* Custom sleek range slider for Dragonland volume & opacity controls */
+input[type="range"].dragonland-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 5px;
+  border-radius: 9999px;
+  outline: none;
+  cursor: pointer;
+}
+
+input[type="range"].dragonland-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 9999px;
+  background: #ffffff;
+  border: 2px solid var(--accent-color, #8b5cf6);
+  box-shadow: 0 0 8px rgba(0, 0, 0, 0.45);
+  transition: transform 140ms ease;
+}
+
+input[type="range"].dragonland-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.18);
+}
+
+/* Native color input clean swatch reset */
+input[type="color"].dragonland-color-input {
+  -webkit-appearance: none;
+  appearance: none;
+  border: none;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="color"].dragonland-color-input::-webkit-color-swatch-wrapper {
+  padding: 0;
+}
+
+input[type="color"].dragonland-color-input::-webkit-color-swatch {
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 8px;
+}
+
+/* Sleek micro-scrollbar for mini agenda / checklist / scratchpad */
+.dragonland-scroll::-webkit-scrollbar {
+  width: 4px;
+}
+
+.dragonland-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.dragonland-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 9999px;
+}
+
+.dragonland-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.3);
+}
