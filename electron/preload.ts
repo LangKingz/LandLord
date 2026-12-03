@@ -9,8 +9,20 @@ export interface HitRect {
 
 export interface InteractiveRegionsPayload {
   capsule: HitRect | null;
+  satellites: HitRect[];
   settings: HitRect | null;
   isDragging: boolean;
+}
+
+export interface SystemTelemetryPayload {
+  hasBattery: boolean;
+  batteryPercent: number;
+  isCharging: boolean;
+  networkConnected: boolean;
+  networkType: 'wifi' | 'ethernet' | 'offline';
+  networkName: string;
+  pingMs: number | null;
+  timestamp: number;
 }
 
 export interface CursorTrackingPayload {
@@ -43,7 +55,23 @@ export interface WindowsMediaState {
   position: number;
   duration: number;
   sourceApp: string;
+  albumArt?: string;
   updatedAt: number;
+}
+
+export interface WifiConnectedEvent {
+  ssid: string;
+  networkName: string;
+  pingMs: number | null;
+  timestamp: number;
+}
+
+export interface WindowsNotificationPayload {
+  id: number;
+  appName: string;
+  title: string;
+  body: string;
+  timestamp: number;
 }
 
 export interface VolumeState {
@@ -178,6 +206,59 @@ const dragonlandApi = {
     return () => {
       ipcRenderer.removeListener('system-stats', listener);
     };
+  },
+
+  getTelemetry: (): Promise<SystemTelemetryPayload> => {
+    return ipcRenderer.invoke('telemetry:get-state');
+  },
+
+  onTelemetryUpdate: (
+    callback: (telemetry: SystemTelemetryPayload) => void
+  ): (() => void) => {
+    const listener = (
+      _event: IpcRendererEvent,
+      telemetry: SystemTelemetryPayload
+    ) => {
+      callback(telemetry);
+    };
+    ipcRenderer.on('telemetry:update', listener);
+    return () => {
+      ipcRenderer.removeListener('telemetry:update', listener);
+    };
+  },
+
+  onWifiConnected: (
+    callback: (event: WifiConnectedEvent) => void
+  ): (() => void) => {
+    const listener = (
+      _event: IpcRendererEvent,
+      event: WifiConnectedEvent
+    ) => {
+      callback(event);
+    };
+    ipcRenderer.on('wifi:connected', listener);
+    return () => {
+      ipcRenderer.removeListener('wifi:connected', listener);
+    };
+  },
+
+  onWindowsNotification: (
+    callback: (notif: WindowsNotificationPayload) => void
+  ): (() => void) => {
+    const listener = (
+      _event: IpcRendererEvent,
+      notif: WindowsNotificationPayload
+    ) => {
+      callback(notif);
+    };
+    ipcRenderer.on('notification:new', listener);
+    return () => {
+      ipcRenderer.removeListener('notification:new', listener);
+    };
+  },
+
+  copyToClipboard: (text: string): Promise<boolean> => {
+    return ipcRenderer.invoke('clipboard:write-text', text);
   },
 
   ...mediaAndSystemBridge,

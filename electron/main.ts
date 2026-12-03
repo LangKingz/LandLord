@@ -1,16 +1,19 @@
 import {
   app,
   BrowserWindow,
+  clipboard,
   ipcMain,
   Menu,
   nativeImage,
   net,
+  powerMonitor,
   screen,
   shell,
   Tray,
 } from 'electron';
-import { ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
+import { ChildProcessWithoutNullStreams, execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import nodeNet from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -23,8 +26,20 @@ export interface HitRect {
 
 export interface InteractiveRegionsPayload {
   capsule: HitRect | null;
+  satellites: HitRect[];
   settings: HitRect | null;
   isDragging: boolean;
+}
+
+export interface SystemTelemetryPayload {
+  hasBattery: boolean;
+  batteryPercent: number;
+  isCharging: boolean;
+  networkConnected: boolean;
+  networkType: 'wifi' | 'ethernet' | 'offline';
+  networkName: string;
+  pingMs: number | null;
+  timestamp: number;
 }
 
 export interface CursorTrackingPayload {
@@ -57,7 +72,23 @@ export interface WindowsMediaState {
   position: number;
   duration: number;
   sourceApp: string;
+  albumArt?: string;
   updatedAt: number;
+}
+
+export interface WifiConnectedEvent {
+  ssid: string;
+  networkName: string;
+  pingMs: number | null;
+  timestamp: number;
+}
+
+export interface WindowsNotificationPayload {
+  id: number;
+  appName: string;
+  title: string;
+  body: string;
+  timestamp: number;
 }
 
 export interface VolumeState {
@@ -90,6 +121,7 @@ const EMPTY_MEDIA_STATE: WindowsMediaState = {
   position: 0,
   duration: 0,
   sourceApp: '',
+  albumArt: '',
   updatedAt: Date.now(),
 };
 
@@ -147,14 +179,26 @@ const WINDOW_WIDTH = 900;
 const WINDOW_HEIGHT = 760;
 const POLL_INTERVAL_MS = 40;
 const SYSTEM_STATS_INTERVAL_MS = 1000;
+const PING_INTERVAL_MS = 5000;
+const WLAN_POLL_INTERVAL_MS = 3000;
 const BRIDGE_GAP_PX = 14;
 const EXIT_HYSTERESIS_PX = 24;
+const SATELLITE_HYSTERESIS_PX = 12;
 const HOVER_COOLDOWN_MS = 250;
 
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let pollTimer: NodeJS.Timeout | null = null;
 let statsTimer: NodeJS.Timeout | null = null;
+let pingTimer: NodeJS.Timeout | null = null;
+let wlanTimer: NodeJS.Timeout | null = null;
+
+let wlanHydrated = false;
+let lastWlanConnected = false;
+let lastWlanSsid = '';
+
+const itunesArtCache = new Map<string, string | null>();
+const itunesInFlight = new Set<string>();
 
 let lastCursorX = Number.NaN;
 let lastCursorY = Number.NaN;
@@ -162,21 +206,33 @@ let forceSendNextCursorTick = true;
 
 let interactiveRegions: InteractiveRegionsPayload = {
   capsule: null,
+  satellites: [],
   settings: null,
   isDragging: false,
 };
 
 let lastIgnoreMouseEvents: boolean | null = null;
 let lastMouseInsideState = false;
+let lastSatelliteHoverState = false;
 let lastHoverTransitionAt = 0;
 
-// Unified Windows PowerShell worker (SMTC + CoreAudio Volume + Foreground Window)
+// Unified Windows PowerShell worker (SMTC + CoreAudio Volume + Foreground Window + Battery/Network)
 let workerProcess: ChildProcessWithoutNullStreams | null = null;
 let workerStdoutBuffer = '';
 let workerStopped = false;
 let latestMediaState: WindowsMediaState = { ...EMPTY_MEDIA_STATE };
 let latestVolumeState: VolumeState = { ...INITIAL_VOLUME_STATE };
 let latestWindowContext: WindowContextState = { ...INITIAL_WINDOW_CONTEXT };
+let latestTelemetry: SystemTelemetryPayload = {
+  hasBattery: false,
+  batteryPercent: 100,
+  isCharging: true,
+  networkConnected: false,
+  networkType: 'offline',
+  networkName: 'Offline',
+  pingMs: null,
+  timestamp: Date.now(),
+};
 
 let nextCommandId = 1;
 const pendingControlRequests = new Map<
@@ -221,7 +277,9 @@ $ProgressPreference = 'SilentlyContinue'
 $csCode = '
 using System;
 using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
 
 namespace DragonlandNative {
     [Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -278,6 +336,68 @@ namespace DragonlandNative {
         [DllImport("user32.dll")] static extern IntPtr GetShellWindow();
         [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
         [DllImport("user32.dll", CharSet = CharSet.Auto)] static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SYSTEM_POWER_STATUS {
+            public byte ACLineStatus;
+            public byte BatteryFlag;
+            public byte BatteryLifePercent;
+            public byte SystemStatusFlag;
+            public int BatteryLifeTime;
+            public int BatteryFullLifeTime;
+        }
+        [DllImport("kernel32.dll")] static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS lpSystemPowerStatus);
+        [DllImport("shcore.dll")] static extern int CreateStreamOverRandomAccessStream([MarshalAs(UnmanagedType.IUnknown)] object randomAccessStream, ref Guid riid, out IStream ppv);
+
+        public static string ReadStreamDataUrl(object rasObj) {
+            if (rasObj == null) return "";
+            IStream istream = null;
+            try {
+                Guid iid = typeof(IStream).GUID;
+                int hr = CreateStreamOverRandomAccessStream(rasObj, ref iid, out istream);
+                if (hr != 0 || istream == null) return "";
+                istream.Seek(0, 0, IntPtr.Zero);
+                var ms = new MemoryStream();
+                byte[] buf = new byte[16384];
+                IntPtr pcbRead = Marshal.AllocHGlobal(4);
+                try {
+                    while (ms.Length <= 2097152) {
+                        Marshal.WriteInt32(pcbRead, 0);
+                        istream.Read(buf, buf.Length, pcbRead);
+                        int n = Marshal.ReadInt32(pcbRead);
+                        if (n <= 0) break;
+                        ms.Write(buf, 0, n);
+                    }
+                } finally {
+                    Marshal.FreeHGlobal(pcbRead);
+                }
+                if (ms.Length == 0) return "";
+                byte[] data = ms.ToArray();
+                string mime = (data.Length >= 8 && data[0] == 0x89 && data[1] == 0x50)
+                    ? "image/png"
+                    : (data.Length >= 4 && data[0] == 0x52 && data[1] == 0x49)
+                        ? "image/webp"
+                        : "image/jpeg";
+                return "data:" + mime + ";base64," + Convert.ToBase64String(data);
+            } catch {
+                return "";
+            } finally {
+                if (istream != null) Marshal.ReleaseComObject(istream);
+            }
+        }
+
+        public static string GetPowerState() {
+            try {
+                SYSTEM_POWER_STATUS s;
+                if (!GetSystemPowerStatus(out s)) return "0|100|1";
+                bool hasBat = (s.BatteryFlag != 128 && s.BatteryFlag != 255 && s.BatteryLifePercent <= 100);
+                int pct = hasBat ? (int)s.BatteryLifePercent : 100;
+                int charging = (s.ACLineStatus == 1) ? 1 : 0;
+                return (hasBat ? "1" : "0") + "|" + pct + "|" + charging;
+            } catch {
+                return "0|100|1";
+            }
+        }
 
         private static IAudioEndpointVolume GetEndpoint() {
             var enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
@@ -393,7 +513,23 @@ function AwaitWinRt($WinRtTask, $ResultType) {
 }
 
 [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType = WindowsRuntime] | Out-Null
+[Windows.Storage.Streams.IRandomAccessStreamWithContentType, Windows.Storage.Streams, ContentType = WindowsRuntime] | Out-Null
+[Windows.UI.Notifications.Management.UserNotificationListener, Windows.UI.Notifications.Management, ContentType = WindowsRuntime] | Out-Null
+[Windows.UI.Notifications.Management.UserNotificationListenerAccessStatus, Windows.UI.Notifications.Management, ContentType = WindowsRuntime] | Out-Null
+[Windows.UI.Notifications.NotificationKinds, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
 $mgr = AwaitWinRt ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
+$script:lastThumbKey = ''
+
+function Get-ThumbnailDataUrl($thumbRef) {
+    if ($null -eq $thumbRef) { return '' }
+    try {
+        $stream = AwaitWinRt ($thumbRef.OpenReadAsync()) ([Windows.Storage.Streams.IRandomAccessStreamWithContentType])
+        if ($null -eq $stream) { return '' }
+        return [DragonlandNative.Bridge]::ReadStreamDataUrl($stream)
+    } catch {
+        return ''
+    }
+}
 
 function Get-ActiveSession($manager) {
     if ($null -eq $manager) { return $null }
@@ -425,6 +561,7 @@ function Send-Line($prefix, $obj) {
 function Emit-SmtcState($manager) {
     $session = Get-ActiveSession $manager
     if ($null -eq $session) {
+        $script:lastThumbKey = ''
         Send-Line 'STATE:' ([PSCustomObject]@{
             hasActiveSession = $false
             title = ''
@@ -433,6 +570,7 @@ function Emit-SmtcState($manager) {
             position = 0
             duration = 0
             sourceApp = ''
+            albumArt = ''
         })
         return
     }
@@ -468,6 +606,19 @@ function Emit-SmtcState($manager) {
         }
 
         $hasSession = ($title.Length -gt 0) -or ($status -eq 'Playing') -or ($status -eq 'Paused')
+        $trackKey = $title + '|' + $artist + '|' + $sourceApp
+        $albumArtPayload = ''
+
+        if (-not $hasSession) {
+            $script:lastThumbKey = ''
+            $albumArtPayload = ''
+        } elseif ($trackKey -eq $script:lastThumbKey) {
+            $albumArtPayload = '__KEEP__'
+        } else {
+            $script:lastThumbKey = $trackKey
+            $thumbRef = if ($null -ne $props) { $props.Thumbnail } else { $null }
+            $albumArtPayload = Get-ThumbnailDataUrl $thumbRef
+        }
 
         Send-Line 'STATE:' ([PSCustomObject]@{
             hasActiveSession = $hasSession
@@ -477,8 +628,10 @@ function Emit-SmtcState($manager) {
             position = [Math]::Round($position, 2)
             duration = [Math]::Round($duration, 2)
             sourceApp = $sourceApp
+            albumArt = $albumArtPayload
         })
     } catch {
+        $script:lastThumbKey = ''
         Send-Line 'STATE:' ([PSCustomObject]@{
             hasActiveSession = $false
             title = ''
@@ -487,6 +640,7 @@ function Emit-SmtcState($manager) {
             position = 0
             duration = 0
             sourceApp = ''
+            albumArt = ''
         })
     }
 }
@@ -509,6 +663,101 @@ function Emit-ForegroundIfChanged([ref]$lastFg) {
     }
 }
 
+[Windows.Networking.Connectivity.NetworkInformation, Windows.Networking.Connectivity, ContentType = WindowsRuntime] | Out-Null
+
+function Emit-PowerIfChanged([ref]$lastBat) {
+    $raw = [DragonlandNative.Bridge]::GetPowerState()
+    if ($raw -ne $lastBat.Value) {
+        $lastBat.Value = $raw
+        [Console]::Out.WriteLine('BAT:' + $raw)
+        [Console]::Out.Flush()
+    }
+}
+
+function Emit-NetworkIfChanged([ref]$lastNet) {
+    try {
+        $prof = [Windows.Networking.Connectivity.NetworkInformation]::GetInternetConnectionProfile()
+        if ($null -eq $prof) {
+            $raw = '0|offline|Offline'
+        } else {
+            $lvl = $prof.GetNetworkConnectivityLevel().ToString()
+            $connected = ($lvl -eq 'InternetAccess') -or ($lvl -eq 'ConstrainedInternetAccess')
+            $isWlan = $prof.IsWlanConnectionProfile
+            $netType = if (-not $connected) { 'offline' } elseif ($isWlan) { 'wifi' } else { 'ethernet' }
+            $netName = if ($isWlan -and $null -ne $prof.WlanConnectionProfileDetails) {
+                [string]$prof.WlanConnectionProfileDetails.GetConnectedSsid()
+            } else {
+                [string]$prof.ProfileName
+            }
+            if (-not $connected) {
+                $netName = 'Offline'
+            } elseif ([string]::IsNullOrWhiteSpace($netName)) {
+                $netName = if ($isWlan) { 'Wi-Fi' } else { 'Ethernet' }
+            }
+            $netName = $netName.Replace('|', ' ')
+            $raw = $(if ($connected) { '1' } else { '0' }) + '|' + $netType + '|' + $netName
+        }
+    } catch {
+        $raw = '0|offline|Offline'
+    }
+    if ($raw -ne $lastNet.Value) {
+        $lastNet.Value = $raw
+        [Console]::Out.WriteLine('NET:' + $raw)
+        [Console]::Out.Flush()
+    }
+}
+
+$notifListener = $null
+$notifAllowed = $false
+try {
+    $notifListener = [Windows.UI.Notifications.Management.UserNotificationListener]::Current
+    $notifStatus = AwaitWinRt ($notifListener.RequestAccessAsync()) ([Windows.UI.Notifications.Management.UserNotificationListenerAccessStatus])
+    $notifAllowed = ($notifStatus -eq 'Allowed')
+} catch {
+    $notifAllowed = $false
+}
+$seenNotifIds = New-Object 'System.Collections.Generic.HashSet[uint32]'
+$script:notifSeeded = $false
+
+function Emit-NewNotifications {
+    if (-not $notifAllowed -or $null -eq $notifListener) { return }
+    try {
+        $list = AwaitWinRt ($notifListener.GetNotificationsAsync([Windows.UI.Notifications.NotificationKinds]::Toast)) ([System.Collections.Generic.IReadOnlyList[Windows.UI.Notifications.UserNotification]])
+        if ($null -eq $list) { return }
+        if (-not $script:notifSeeded) {
+            foreach ($n in $list) {
+                [void]$seenNotifIds.Add([uint32]$n.Id)
+            }
+            $script:notifSeeded = $true
+            return
+        }
+        foreach ($n in $list) {
+            $nid = [uint32]$n.Id
+            if (-not $seenNotifIds.Contains($nid)) {
+                [void]$seenNotifIds.Add($nid)
+                $appName = try { [string]$n.AppInfo.DisplayInfo.DisplayName } catch { 'Windows' }
+                if ($appName -match 'Dragonland|Landlord') { continue }
+                $bindings = try { $n.Notification.Visual.Bindings } catch { $null }
+                $texts = @()
+                if ($null -ne $bindings) {
+                    $b = $bindings | Select-Object -First 1
+                    if ($null -ne $b) {
+                        $texts = @($b.GetTextElements() | ForEach-Object { [string]$_.Text })
+                    }
+                }
+                $nTitle = if ($texts.Length -ge 1 -and $texts[0]) { $texts[0] } else { $appName }
+                $nBody = if ($texts.Length -ge 2) { (($texts[1..($texts.Length - 1)] | Where-Object { $_ }) -join ' - ') } else { '' }
+                Send-Line 'NOTIF:' ([PSCustomObject]@{
+                    id = [int64]$nid
+                    appName = $appName
+                    title = $nTitle
+                    body = $nBody
+                })
+            }
+        }
+    } catch {}
+}
+
 $nl = [char]10
 $stdin = [Console]::OpenStandardInput()
 $buf = New-Object byte[] 1024
@@ -518,12 +767,20 @@ $readTask = $stdin.ReadAsync($buf, 0, $buf.Length)
 $smtcTick = 0
 $audioTick = 0
 $fgTick = 0
+$batTick = 0
+$netTick = 0
+$notifTick = 0
 $lastVol = ''
 $lastFg = ''
+$lastBat = ''
+$lastNet = ''
 
 Emit-SmtcState $mgr
 Emit-AudioIfChanged ([ref]$lastVol)
 Emit-ForegroundIfChanged ([ref]$lastFg)
+Emit-PowerIfChanged ([ref]$lastBat)
+Emit-NetworkIfChanged ([ref]$lastNet)
+Emit-NewNotifications
 
 while ($true) {
     try {
@@ -550,7 +807,11 @@ while ($true) {
                     $action = $parts[1].ToLower()
                     $ok = $false
 
-                    if ($action -eq 'setvol' -and $parts.Length -ge 3) {
+                    if ($action -eq 'probebat') {
+                        Emit-PowerIfChanged ([ref]$lastBat)
+                        Emit-NetworkIfChanged ([ref]$lastNet)
+                        Send-Line 'ACK:' ([PSCustomObject]@{ id = $cmdId; ok = $true })
+                    } elseif ($action -eq 'setvol' -and $parts.Length -ge 3) {
                         $lvl = [int]$parts[2]
                         $muteFlag = if ($parts.Length -ge 4) { [int]$parts[3] } else { -1 }
                         $ok = [DragonlandNative.Bridge]::SetVolume($lvl, $muteFlag)
@@ -610,6 +871,24 @@ while ($true) {
         $smtcTick = 0
         Emit-SmtcState $mgr
     }
+
+    $notifTick++
+    if ($notifTick -ge 10) {
+        $notifTick = 0
+        Emit-NewNotifications
+    }
+
+    $batTick++
+    if ($batTick -ge 20) {
+        $batTick = 0
+        Emit-PowerIfChanged ([ref]$lastBat)
+    }
+
+    $netTick++
+    if ($netTick -ge 50) {
+        $netTick = 0
+        Emit-NetworkIfChanged ([ref]$lastNet)
+    }
 }
 `;
 
@@ -626,6 +905,65 @@ function formatSourceApp(rawAppId: string): string {
   if (lower.includes('applemusic') || lower.includes('itunes')) return 'Apple Music';
   if (lower.includes('music') || lower.includes('zune')) return 'Media Player';
   return rawAppId.split(/[.!\\]/)[0] || rawAppId;
+}
+
+async function resolveItunesArtwork(
+  lookupKey: string,
+  title: string,
+  artist: string,
+  expectedTrackKey: string
+) {
+  if (itunesArtCache.has(lookupKey) || itunesInFlight.has(lookupKey)) return;
+  itunesInFlight.add(lookupKey);
+
+  try {
+    const query = [artist, title].filter(Boolean).join(' ').trim();
+    if (!query) {
+      itunesArtCache.set(lookupKey, null);
+      return;
+    }
+
+    const res = await net.fetch(
+      `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&media=music&limit=1`,
+      { signal: AbortSignal.timeout(4000) }
+    );
+    if (!res.ok) {
+      itunesArtCache.set(lookupKey, null);
+      return;
+    }
+    const json = (await res.json()) as {
+      results?: Array<{ artworkUrl100?: string }>;
+    };
+    const rawUrl = json?.results?.[0]?.artworkUrl100;
+    const highResUrl =
+      typeof rawUrl === 'string' && rawUrl
+        ? rawUrl.replace(/\/\d+x\d+bb(\.\w+)$/i, '/300x300bb$1')
+        : null;
+
+    itunesArtCache.set(lookupKey, highResUrl);
+
+    if (highResUrl) {
+      const currentKey = `${latestMediaState.title}::${latestMediaState.artist}::${latestMediaState.sourceApp}`;
+      if (currentKey === expectedTrackKey && !latestMediaState.albumArt) {
+        latestMediaState = {
+          ...latestMediaState,
+          albumArt: highResUrl,
+          updatedAt: Date.now(),
+        };
+        if (
+          mainWindow &&
+          !mainWindow.isDestroyed() &&
+          !mainWindow.webContents.isLoading()
+        ) {
+          mainWindow.webContents.send('media:update', latestMediaState);
+        }
+      }
+    }
+  } catch {
+    itunesArtCache.set(lookupKey, null);
+  } finally {
+    itunesInFlight.delete(lookupKey);
+  }
 }
 
 function handleWorkerStdoutLine(rawLine: string) {
@@ -711,6 +1049,75 @@ function handleWorkerStdoutLine(rawLine: string) {
     return;
   }
 
+  if (line.startsWith('BAT:')) {
+    const parts = line.slice(4).split('|');
+    const hasBattery = parts[0] === '1';
+    const pct = Number(parts[1]);
+    const isCharging = parts[2] === '1';
+    if (Number.isFinite(pct) && pct >= 0 && pct <= 100) {
+      latestTelemetry = {
+        ...latestTelemetry,
+        hasBattery,
+        batteryPercent: pct,
+        isCharging,
+        timestamp: Date.now(),
+      };
+      emitTelemetryUpdate();
+    }
+    return;
+  }
+
+  if (line.startsWith('NET:')) {
+    const parts = line.slice(4).split('|');
+    const networkConnected = parts[0] === '1';
+    const rawType = parts[1];
+    const networkType: SystemTelemetryPayload['networkType'] =
+      rawType === 'wifi' || rawType === 'ethernet' ? rawType : 'offline';
+    const networkName = (parts[2] ?? '').trim() || (networkConnected ? 'Connected' : 'Offline');
+    latestTelemetry = {
+      ...latestTelemetry,
+      networkConnected,
+      networkType,
+      networkName,
+      pingMs: networkConnected ? latestTelemetry.pingMs : null,
+      timestamp: Date.now(),
+    };
+    emitTelemetryUpdate();
+    return;
+  }
+
+  if (line.startsWith('NOTIF:')) {
+    try {
+      const parsed = JSON.parse(line.slice(6)) as {
+        id?: number;
+        appName?: string;
+        title?: string;
+        body?: string;
+      };
+      const payload: WindowsNotificationPayload = {
+        id: typeof parsed.id === 'number' ? parsed.id : Date.now(),
+        appName:
+          typeof parsed.appName === 'string' && parsed.appName.trim()
+            ? parsed.appName.trim()
+            : 'Windows',
+        title: typeof parsed.title === 'string' ? parsed.title.trim() : '',
+        body: typeof parsed.body === 'string' ? parsed.body.trim() : '',
+        timestamp: Date.now(),
+      };
+      if (
+        (payload.title || payload.body) &&
+        mainWindow &&
+        !mainWindow.isDestroyed() &&
+        !mainWindow.webContents.isLoading()
+      ) {
+        mainWindow.webContents.send('notification:new', payload);
+      }
+    } catch {
+      // Ignore malformed notification JSON
+    }
+    return;
+  }
+
   if (line.startsWith('STATE:')) {
     try {
       const parsed = JSON.parse(line.slice(6)) as Partial<WindowsMediaState>;
@@ -719,10 +1126,41 @@ function handleWorkerStdoutLine(rawLine: string) {
           ? parsed.status
           : 'Stopped';
 
+      const nextTitle = typeof parsed.title === 'string' ? parsed.title : '';
+      const nextArtist = typeof parsed.artist === 'string' ? parsed.artist : '';
+      const nextSource = formatSourceApp(
+        typeof parsed.sourceApp === 'string' ? parsed.sourceApp : ''
+      );
+      const nextHasSession = Boolean(parsed.hasActiveSession);
+
+      const prevTrackKey = `${latestMediaState.title}::${latestMediaState.artist}::${latestMediaState.sourceApp}`;
+      const nextTrackKey = `${nextTitle}::${nextArtist}::${nextSource}`;
+      const lookupKey = `${nextArtist.trim().toLowerCase()}::${nextTitle.trim().toLowerCase()}`;
+
+      let resolvedArt = '';
+      if (parsed.albumArt === '__KEEP__') {
+        resolvedArt =
+          nextTrackKey === prevTrackKey ? latestMediaState.albumArt ?? '' : '';
+      } else if (
+        typeof parsed.albumArt === 'string' &&
+        parsed.albumArt.length > 0
+      ) {
+        resolvedArt = parsed.albumArt;
+      }
+
+      if (!resolvedArt && nextHasSession && nextTitle.trim()) {
+        const cached = itunesArtCache.get(lookupKey);
+        if (cached) {
+          resolvedArt = cached;
+        } else if (cached === undefined) {
+          void resolveItunesArtwork(lookupKey, nextTitle, nextArtist, nextTrackKey);
+        }
+      }
+
       const nextState: WindowsMediaState = {
-        hasActiveSession: Boolean(parsed.hasActiveSession),
-        title: typeof parsed.title === 'string' ? parsed.title : '',
-        artist: typeof parsed.artist === 'string' ? parsed.artist : '',
+        hasActiveSession: nextHasSession,
+        title: nextTitle,
+        artist: nextArtist,
         status,
         position:
           typeof parsed.position === 'number' && Number.isFinite(parsed.position)
@@ -732,9 +1170,8 @@ function handleWorkerStdoutLine(rawLine: string) {
           typeof parsed.duration === 'number' && Number.isFinite(parsed.duration)
             ? parsed.duration
             : 0,
-        sourceApp: formatSourceApp(
-          typeof parsed.sourceApp === 'string' ? parsed.sourceApp : ''
-        ),
+        sourceApp: nextSource,
+        albumArt: resolvedArt,
         updatedAt: Date.now(),
       };
 
@@ -756,9 +1193,20 @@ function handleWorkerStdoutLine(rawLine: string) {
 function startWindowsBridgeWorker() {
   if (process.platform !== 'win32' || workerStopped || workerProcess) return;
 
+  let scriptPath = '';
+  try {
+    const dir = app.getPath('userData');
+    fs.mkdirSync(dir, { recursive: true });
+    scriptPath = path.join(dir, 'dragonland-bridge.ps1');
+    fs.writeFileSync(scriptPath, `\uFEFF${WINDOWS_BRIDGE_WORKER}`, 'utf8');
+  } catch {
+    scriptPath = path.join(os.tmpdir(), 'dragonland-bridge.ps1');
+    fs.writeFileSync(scriptPath, `\uFEFF${WINDOWS_BRIDGE_WORKER}`, 'utf8');
+  }
+
   workerProcess = spawn(
     'powershell',
-    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', WINDOWS_BRIDGE_WORKER],
+    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
     {
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -1021,6 +1469,18 @@ function isPointInRect(
   return px >= left && px <= right && py >= top && py <= bottom;
 }
 
+function isPointInAnyRect(
+  px: number,
+  py: number,
+  rects: HitRect[] | undefined,
+  winX: number,
+  winY: number,
+  padding = 0
+): boolean {
+  if (!rects || rects.length === 0) return false;
+  return rects.some((r) => isPointInRect(px, py, r, winX, winY, padding));
+}
+
 function isPointInBridge(
   px: number,
   py: number,
@@ -1050,16 +1510,16 @@ function evaluateMouseInteraction(
   if (!mainWindow || mainWindow.isDestroyed()) return;
   if (mainWindow.webContents.isLoading()) return;
 
-  const { capsule, settings, isDragging } = interactiveRegions;
+  const { capsule, satellites, settings, isDragging } = interactiveRegions;
 
-  let rawInside = false;
+  let wantExpand = false;
 
   if (!lastMouseInsideState) {
-    // Entry check: cursor must strictly enter inside the current capsule dimensions (0px outward padding)
+    // Entry check: cursor must strictly enter inside the current center capsule dimensions (0px outward padding)
     const inCapsuleStrict = capsule
       ? isPointInRect(cursor.x, cursor.y, capsule, winBounds.x, winBounds.y, 0)
       : false;
-    rawInside = inCapsuleStrict || isDragging;
+    wantExpand = inCapsuleStrict || isDragging;
   } else {
     // Exit check: expand active zone by 24px hysteresis padding to prevent edge flicker
     const inCapsuleSafe = capsule
@@ -1095,24 +1555,46 @@ function evaluateMouseInteraction(
           )
         : false;
 
-    rawInside = inCapsuleSafe || inSettingsSafe || inBridgeSafe || isDragging;
+    wantExpand = inCapsuleSafe || inSettingsSafe || inBridgeSafe || isDragging;
   }
 
-  // Only act when state genuinely changes
-  if (rawInside === lastMouseInsideState) {
-    return;
-  }
-
-  // Enforce 250ms state lock / cooldown between Collapsed <-> Expanded transitions
   const now = Date.now();
-  if (now - lastHoverTransitionAt < HOVER_COOLDOWN_MS) {
-    return;
+  let effectiveExpanded = lastMouseInsideState;
+  if (
+    wantExpand !== lastMouseInsideState &&
+    now - lastHoverTransitionAt >= HOVER_COOLDOWN_MS
+  ) {
+    lastMouseInsideState = wantExpand;
+    lastHoverTransitionAt = now;
+    effectiveExpanded = wantExpand;
+    mainWindow.webContents.send('ui-hover-changed', wantExpand);
   }
 
-  lastMouseInsideState = rawInside;
-  lastHoverTransitionAt = now;
+  // Separate satellite capture zone so satellites are clickable/hoverable without triggering main expand
+  const inSatellitesStrict = isPointInAnyRect(
+    cursor.x,
+    cursor.y,
+    satellites,
+    winBounds.x,
+    winBounds.y,
+    0
+  );
+  const inSatellitesSafe = isPointInAnyRect(
+    cursor.x,
+    cursor.y,
+    satellites,
+    winBounds.x,
+    winBounds.y,
+    SATELLITE_HYSTERESIS_PX
+  );
+  lastSatelliteHoverState = lastSatelliteHoverState
+    ? inSatellitesSafe
+    : inSatellitesStrict;
 
-  const shouldIgnore = !rawInside;
+  const wantCapture =
+    effectiveExpanded || lastSatelliteHoverState || isDragging;
+  const shouldIgnore = !wantCapture;
+
   if (lastIgnoreMouseEvents !== shouldIgnore) {
     lastIgnoreMouseEvents = shouldIgnore;
     if (shouldIgnore) {
@@ -1124,8 +1606,6 @@ function evaluateMouseInteraction(
       mainWindow.setIgnoreMouseEvents(false);
     }
   }
-
-  mainWindow.webContents.send('ui-hover-changed', rawInside);
 }
 
 function buildCursorPayload(
@@ -1162,6 +1642,117 @@ function repositionWindow() {
   forceSendNextCursorTick = true;
 }
 
+function emitTelemetryUpdate() {
+  if (
+    mainWindow &&
+    !mainWindow.isDestroyed() &&
+    !mainWindow.webContents.isLoading()
+  ) {
+    mainWindow.webContents.send('telemetry:update', latestTelemetry);
+  }
+}
+
+function probeSingleTcpEndpoint(
+  host: string,
+  port: number,
+  timeoutMs = 1500
+): Promise<number | null> {
+  return new Promise((resolve) => {
+    const startedAt = Date.now();
+    const socket = new nodeNet.Socket();
+    let settled = false;
+
+    const finish = (latencyMs: number | null) => {
+      if (settled) return;
+      settled = true;
+      socket.removeAllListeners();
+      socket.destroy();
+      resolve(latencyMs);
+    };
+
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => {
+      finish(Math.max(1, Date.now() - startedAt));
+    });
+    socket.once('timeout', () => finish(null));
+    socket.once('error', () => finish(null));
+    socket.connect(port, host);
+  });
+}
+
+async function refreshInternetPing() {
+  let latency = await probeSingleTcpEndpoint('1.1.1.1', 443, 1500);
+  if (latency === null) {
+    latency = await probeSingleTcpEndpoint('8.8.8.8', 443, 1500);
+  }
+  latestTelemetry = {
+    ...latestTelemetry,
+    pingMs: latency,
+    networkConnected: latency !== null ? true : latestTelemetry.networkConnected,
+    networkType:
+      latency !== null && latestTelemetry.networkType === 'offline'
+        ? 'ethernet'
+        : latestTelemetry.networkType,
+    timestamp: Date.now(),
+  };
+  emitTelemetryUpdate();
+}
+
+function pollWlanInterfaces() {
+  if (process.platform !== 'win32') return;
+  execFile(
+    'netsh',
+    ['wlan', 'show', 'interfaces'],
+    { windowsHide: true, timeout: 2500 },
+    (err, stdout) => {
+      if (err || !stdout) return;
+
+      const stateMatch = stdout.match(/^\s*(?:State|Status)\s*:\s*(.+)$/im);
+      const ssidMatch = stdout.match(/^\s*SSID\s*:\s*(.+)$/im);
+
+      const stateStr = (stateMatch?.[1] ?? '').trim().toLowerCase();
+      const connected = /\bconnected\b|\bterhubung\b/.test(stateStr);
+      const ssid = (ssidMatch?.[1] ?? '').trim();
+
+      if (connected && ssid) {
+        const becameConnected =
+          wlanHydrated && (!lastWlanConnected || ssid !== lastWlanSsid);
+
+        lastWlanConnected = true;
+        lastWlanSsid = ssid;
+        wlanHydrated = true;
+
+        latestTelemetry = {
+          ...latestTelemetry,
+          networkConnected: true,
+          networkType: 'wifi',
+          networkName: ssid,
+          timestamp: Date.now(),
+        };
+        emitTelemetryUpdate();
+
+        if (
+          becameConnected &&
+          mainWindow &&
+          !mainWindow.isDestroyed() &&
+          !mainWindow.webContents.isLoading()
+        ) {
+          mainWindow.webContents.send('wifi:connected', {
+            ssid,
+            networkName: ssid,
+            pingMs: latestTelemetry.pingMs,
+            timestamp: Date.now(),
+          } satisfies WifiConnectedEvent);
+        }
+      } else {
+        wlanHydrated = true;
+        lastWlanConnected = false;
+        lastWlanSsid = '';
+      }
+    }
+  );
+}
+
 function startPolling() {
   stopPolling();
 
@@ -1196,6 +1787,14 @@ function startPolling() {
 
     mainWindow.webContents.send('system-stats', computeSystemStats());
   }, SYSTEM_STATS_INTERVAL_MS);
+
+  void refreshInternetPing();
+  pingTimer = setInterval(() => {
+    void refreshInternetPing();
+  }, PING_INTERVAL_MS);
+
+  pollWlanInterfaces();
+  wlanTimer = setInterval(pollWlanInterfaces, WLAN_POLL_INTERVAL_MS);
 }
 
 function stopPolling() {
@@ -1206,6 +1805,14 @@ function stopPolling() {
   if (statsTimer) {
     clearInterval(statsTimer);
     statsTimer = null;
+  }
+  if (pingTimer) {
+    clearInterval(pingTimer);
+    pingTimer = null;
+  }
+  if (wlanTimer) {
+    clearInterval(wlanTimer);
+    wlanTimer = null;
   }
 }
 
@@ -1343,6 +1950,7 @@ function createWindow() {
     mainWindow.webContents.send('media:update', latestMediaState);
     mainWindow.webContents.send('volume:update', latestVolumeState);
     mainWindow.webContents.send('window:context-update', latestWindowContext);
+    mainWindow.webContents.send('telemetry:update', latestTelemetry);
   });
 
   mainWindow.on('closed', () => {
@@ -1380,6 +1988,16 @@ function registerIpcHandlers() {
       return computeSystemStats();
     }
     return latestSystemStats;
+  });
+
+  ipcMain.handle('telemetry:get-state', () => {
+    return latestTelemetry;
+  });
+
+  ipcMain.handle('clipboard:write-text', (_event, text: string) => {
+    if (typeof text !== 'string') return false;
+    clipboard.writeText(text);
+    return true;
   });
 
   ipcMain.handle('app:get-version', () => {
@@ -1442,6 +2060,13 @@ app.whenReady().then(() => {
   createWindow();
   createTray();
   startWindowsBridgeWorker();
+
+  powerMonitor.on('on-ac', () => {
+    void sendWorkerCommand('probebat');
+  });
+  powerMonitor.on('on-battery', () => {
+    void sendWorkerCommand('probebat');
+  });
 
   screen.on('display-metrics-changed', repositionWindow);
   screen.on('display-added', repositionWindow);

@@ -1,5 +1,10 @@
 import { CSSProperties, useCallback, useEffect, useMemo, useState } from 'react';
-import { LayoutMode, ThemePresetId, ThemeSettings } from '../types/dragonland';
+import {
+  LayoutMode,
+  SatelliteId,
+  ThemePresetId,
+  ThemeSettings,
+} from '../types/dragonland';
 
 const STORAGE_KEY = 'dragonland_theme_settings_v1';
 
@@ -11,6 +16,16 @@ export const DEFAULT_THEME_SETTINGS: ThemeSettings = {
   glassOpacity: 0.68,
   glowMode: false,
   standbyWidth: 170,
+  maxSatellites: 2,
+  satellites: {
+    audio: true,
+    battery: true,
+    wifi: true,
+    reminder: true,
+  },
+  prayerEnabled: false,
+  prayerCity: 'Pontianak',
+  windowsNotificationsEnabled: true,
   showMiniLyricsInIdle: true,
   defaultFocusMode: false,
   autoHideOnBrowse: true,
@@ -136,6 +151,39 @@ function loadInitialSettings(): ThemeSettings {
         Number.isFinite(parsed.standbyWidth)
           ? Math.max(140, Math.min(260, Math.round(parsed.standbyWidth)))
           : DEFAULT_THEME_SETTINGS.standbyWidth,
+      maxSatellites:
+        parsed.maxSatellites === 1 ||
+        parsed.maxSatellites === 2 ||
+        parsed.maxSatellites === 3
+          ? parsed.maxSatellites
+          : DEFAULT_THEME_SETTINGS.maxSatellites,
+      satellites: {
+        audio:
+          typeof parsed.satellites?.audio === 'boolean'
+            ? parsed.satellites.audio
+            : DEFAULT_THEME_SETTINGS.satellites.audio,
+        battery:
+          typeof parsed.satellites?.battery === 'boolean'
+            ? parsed.satellites.battery
+            : DEFAULT_THEME_SETTINGS.satellites.battery,
+        wifi:
+          typeof parsed.satellites?.wifi === 'boolean'
+            ? parsed.satellites.wifi
+            : DEFAULT_THEME_SETTINGS.satellites.wifi,
+        reminder:
+          typeof parsed.satellites?.reminder === 'boolean'
+            ? parsed.satellites.reminder
+            : DEFAULT_THEME_SETTINGS.satellites.reminder,
+      },
+      prayerEnabled: Boolean(parsed.prayerEnabled),
+      prayerCity:
+        typeof parsed.prayerCity === 'string' && parsed.prayerCity.trim()
+          ? parsed.prayerCity.trim()
+          : DEFAULT_THEME_SETTINGS.prayerCity,
+      windowsNotificationsEnabled:
+        typeof parsed.windowsNotificationsEnabled === 'boolean'
+          ? parsed.windowsNotificationsEnabled
+          : DEFAULT_THEME_SETTINGS.windowsNotificationsEnabled,
       showMiniLyricsInIdle:
         typeof parsed.showMiniLyricsInIdle === 'boolean'
           ? parsed.showMiniLyricsInIdle
@@ -223,6 +271,50 @@ export function useThemeSettings() {
       standbyWidth: Math.max(140, Math.min(260, Math.round(standbyWidth))),
     }));
   }, []);
+
+  const setMaxSatellites = useCallback((maxSatellites: 1 | 2 | 3) => {
+    setSettings((prev) => ({
+      ...prev,
+      maxSatellites,
+    }));
+  }, []);
+
+  const setSatelliteEnabled = useCallback(
+    (id: SatelliteId, enabled: boolean) => {
+      setSettings((prev) => ({
+        ...prev,
+        satellites: {
+          ...prev.satellites,
+          [id]: enabled,
+        },
+      }));
+    },
+    []
+  );
+
+  const setPrayerEnabled = useCallback((prayerEnabled: boolean) => {
+    setSettings((prev) => ({
+      ...prev,
+      prayerEnabled,
+    }));
+  }, []);
+
+  const setPrayerCity = useCallback((prayerCity: string) => {
+    setSettings((prev) => ({
+      ...prev,
+      prayerCity: prayerCity.trim() || 'Pontianak',
+    }));
+  }, []);
+
+  const setWindowsNotificationsEnabled = useCallback(
+    (windowsNotificationsEnabled: boolean) => {
+      setSettings((prev) => ({
+        ...prev,
+        windowsNotificationsEnabled,
+      }));
+    },
+    []
+  );
 
   const setShowMiniLyricsInIdle = useCallback(
     (showMiniLyricsInIdle: boolean) => {
@@ -340,6 +432,11 @@ export function useThemeSettings() {
     setGlassOpacity,
     setGlowMode,
     setStandbyWidth,
+    setMaxSatellites,
+    setSatelliteEnabled,
+    setPrayerEnabled,
+    setPrayerCity,
+    setWindowsNotificationsEnabled,
     setShowMiniLyricsInIdle,
     setDefaultFocusMode,
     setAutoHideOnBrowse,

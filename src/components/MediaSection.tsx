@@ -1,6 +1,7 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
+  Disc3,
   Mic2,
   Pause,
   Play,
@@ -22,6 +23,7 @@ function formatTimeSec(sec: number): string {
 interface MediaSectionProps {
   accentColor: string;
   isLightSurface: boolean;
+  glowMode: boolean;
   title: string;
   artist: string;
   sourceApp: string;
@@ -29,6 +31,7 @@ interface MediaSectionProps {
   status: 'Playing' | 'Paused' | 'Stopped';
   position: number;
   duration: number;
+  albumArt: string;
   volume: number;
   isMuted: boolean;
   showLyrics: boolean;
@@ -50,6 +53,7 @@ interface MediaSectionProps {
 export const MediaSection: React.FC<MediaSectionProps> = ({
   accentColor,
   isLightSurface,
+  glowMode,
   title,
   artist,
   sourceApp,
@@ -57,6 +61,7 @@ export const MediaSection: React.FC<MediaSectionProps> = ({
   status,
   position,
   duration,
+  albumArt,
   volume,
   isMuted,
   showLyrics,
@@ -74,16 +79,31 @@ export const MediaSection: React.FC<MediaSectionProps> = ({
   onToggleLyrics,
   onBeginPointerDrag,
 }) => {
+  const [imgError, setImgError] = useState(false);
+
+  useEffect(() => {
+    setImgError(false);
+  }, [albumArt]);
+
+  const validAlbumArt =
+    hasActiveSession && Boolean(albumArt) && !imgError ? albumArt : '';
+
   const isPlaying = status === 'Playing';
   const effectiveVolume = isMuted ? 0 : volume;
   const progressPct =
     duration > 0 ? Math.min(100, Math.round((position / duration) * 100)) : 0;
 
-  const textPrimary = isLightSurface ? 'text-slate-900' : 'text-white';
-  const textSecondary = isLightSurface ? 'text-slate-600' : 'text-zinc-500';
-  const controlCls = isLightSurface
-    ? 'text-slate-700 hover:text-slate-950'
-    : 'text-white/75 hover:text-white';
+  // Over album-art glassmorphic dark layer, always keep crisp high-contrast white text
+  const useDarkGlassText = Boolean(validAlbumArt) || !isLightSurface;
+  const textPrimary = useDarkGlassText ? 'text-white' : 'text-slate-900';
+  const textSecondary = validAlbumArt
+    ? 'text-white/65'
+    : isLightSurface
+      ? 'text-slate-600'
+      : 'text-zinc-500';
+  const controlCls = useDarkGlassText
+    ? 'text-white/75 hover:text-white'
+    : 'text-slate-700 hover:text-slate-950';
 
   const VolumeIcon =
     effectiveVolume === 0 ? VolumeX : effectiveVolume < 45 ? Volume1 : Volume2;
@@ -121,45 +141,96 @@ export const MediaSection: React.FC<MediaSectionProps> = ({
 
   return (
     <div
-      className="flex flex-col justify-center gap-3 w-full min-w-0"
+      className={`relative overflow-hidden rounded-2xl w-full min-w-0 ${
+        validAlbumArt
+          ? 'bg-black/55 backdrop-blur-md border-t border-white/15 p-3'
+          : ''
+      }`}
       onClick={(e) => e.stopPropagation()}
     >
-      {/* Track Title + Artist + Quiet Lyrics Toggle */}
-      <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0 flex-1 leading-snug">
-          <p
-            className={`text-[13px] font-medium truncate ${
-              hasActiveSession ? textPrimary : textSecondary
-            }`}
-            title={hasActiveSession ? title : 'No active Windows media'}
-          >
-            {hasActiveSession
-              ? title || 'Windows Media'
-              : 'Tidak ada media aktif'}
-          </p>
-          <p className={`text-[11px] truncate mt-0.5 ${textSecondary}`}>
-            {hasActiveSession
-              ? artist || sourceApp || 'Windows Media'
-              : 'Putar Spotify, YouTube, atau player Windows'}
-          </p>
-        </div>
+      {/* Dynamic Album Art Glassmorphism Backdrop Layers */}
+      {validAlbumArt && (
+        <>
+          <img
+            src={validAlbumArt}
+            alt=""
+            aria-hidden="true"
+            onError={() => setImgError(true)}
+            className="pointer-events-none absolute inset-0 w-full h-full object-cover blur-2xl scale-125 opacity-35 transition-all duration-700"
+          />
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 bg-black/55 backdrop-blur-md border-t border-white/15"
+          />
+        </>
+      )}
 
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            onToggleLyrics();
-          }}
-          aria-label={showLyrics ? 'Hide lyrics' : 'Show synced lyrics'}
-          title={showLyrics ? 'Tutup lirik' : 'Tampilkan lirik'}
-          className={`p-1 transition-colors cursor-pointer shrink-0 ${
-            showLyrics ? '' : 'text-white/35 hover:text-white/90'
-          }`}
-          style={showLyrics ? { color: accentColor } : undefined}
-        >
-          <Mic2 strokeWidth={1.75} className="w-3.5 h-3.5" />
-        </button>
-      </div>
+      <div className="relative z-10 flex flex-col justify-center gap-2.5 w-full min-w-0">
+        {/* Album Art Thumbnail + Track Title + Artist + Quiet Lyrics Toggle */}
+        <div className="flex items-center justify-between gap-2.5">
+          {validAlbumArt ? (
+            <img
+              src={validAlbumArt}
+              alt={title || 'Album Cover'}
+              onError={() => setImgError(true)}
+              className="rounded-lg w-11 h-11 object-cover shrink-0 border border-white/10 shadow-md"
+            />
+          ) : hasActiveSession ? (
+            <div className="rounded-lg w-11 h-11 shrink-0 bg-white/[0.06] border border-white/10 flex items-center justify-center">
+              <Disc3
+                strokeWidth={1.6}
+                className={`w-5 h-5 ${textSecondary}`}
+              />
+            </div>
+          ) : null}
+
+          <div className="min-w-0 flex-1 leading-snug">
+            <p
+              className={`text-[13px] font-medium truncate ${
+                hasActiveSession ? textPrimary : textSecondary
+              }`}
+              title={hasActiveSession ? title : 'No active Windows media'}
+            >
+              {hasActiveSession
+                ? title || 'Windows Media'
+                : 'Tidak ada media aktif'}
+            </p>
+            <p className={`text-[11px] truncate mt-0.5 ${textSecondary}`}>
+              {hasActiveSession
+                ? artist || sourceApp || 'Windows Media'
+                : 'Putar Spotify, YouTube, atau player Windows'}
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleLyrics();
+            }}
+            aria-label={showLyrics ? 'Hide lyrics' : 'Show synced lyrics'}
+            title={showLyrics ? 'Tutup lirik' : 'Tampilkan lirik'}
+            className={`p-1 transition-colors cursor-pointer shrink-0 ${
+              showLyrics
+                ? ''
+                : useDarkGlassText
+                  ? 'text-white/40 hover:text-white/90'
+                  : 'text-slate-500 hover:text-slate-900'
+            }`}
+            style={
+              showLyrics
+                ? {
+                    color: accentColor,
+                    filter: glowMode
+                      ? `drop-shadow(0 0 5px ${accentColor})`
+                      : undefined,
+                  }
+                : undefined
+            }
+          >
+            <Mic2 strokeWidth={1.75} className="w-3.5 h-3.5" />
+          </button>
+        </div>
 
       {/* Synced Lyrics (when enabled — zero boxes, clean vertical fade) */}
       <AnimatePresence initial={false}>
@@ -199,6 +270,11 @@ export const MediaSection: React.FC<MediaSectionProps> = ({
                     </p>
                     <p
                       className={`text-[12px] font-medium truncate max-w-full ${textPrimary}`}
+                      style={
+                        glowMode
+                          ? { textShadow: `0 0 12px ${accentColor}66` }
+                          : undefined
+                      }
                       title={activeLine?.text}
                     >
                       {activeLine?.text ?? '♪'}
@@ -244,11 +320,15 @@ export const MediaSection: React.FC<MediaSectionProps> = ({
           onClick={handleProgressBarClick}
           className={`h-[3px] flex-1 rounded-full overflow-hidden ${
             hasActiveSession && duration > 0 ? 'cursor-pointer' : ''
-          } ${isLightSurface ? 'bg-slate-900/12' : 'bg-white/10'}`}
+          } ${useDarkGlassText ? 'bg-white/15' : 'bg-slate-900/12'}`}
         >
           <div
             className="h-full rounded-full transition-[width] duration-150"
-            style={{ width: `${progressPct}%`, backgroundColor: accentColor }}
+            style={{
+              width: `${progressPct}%`,
+              backgroundColor: accentColor,
+              boxShadow: glowMode ? `0 0 8px ${accentColor}88` : undefined,
+            }}
           />
         </div>
 
@@ -347,13 +427,18 @@ export const MediaSection: React.FC<MediaSectionProps> = ({
             className="dragonland-slider w-[64px]"
             style={{
               background: `linear-gradient(to right, ${accentColor} 0%, ${accentColor} ${effectiveVolume}%, ${
-                isLightSurface ? 'rgba(15,23,42,0.14)' : 'rgba(255,255,255,0.14)'
+                useDarkGlassText
+                  ? 'rgba(255,255,255,0.16)'
+                  : 'rgba(15,23,42,0.14)'
               } ${effectiveVolume}%, ${
-                isLightSurface ? 'rgba(15,23,42,0.14)' : 'rgba(255,255,255,0.14)'
+                useDarkGlassText
+                  ? 'rgba(255,255,255,0.16)'
+                  : 'rgba(15,23,42,0.14)'
               } 100%)`,
             }}
           />
         </div>
+      </div>
       </div>
     </div>
   );

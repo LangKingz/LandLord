@@ -1,13 +1,26 @@
 import React, { useMemo, useState } from 'react';
-import { Check, ChevronLeft, ChevronRight, Plus, Trash2 } from 'lucide-react';
+import {
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Compass,
+  Plus,
+  Trash2,
+} from 'lucide-react';
 import { formatDateKey } from '../hooks/useAgendaReminders';
-import { AgendaItem } from '../types/dragonland';
+import { AgendaItem, NextPrayerInfo, PrayerEntry } from '../types/dragonland';
 
 interface CalendarSectionProps {
   now: Date;
   items: AgendaItem[];
   accentColor: string;
   isLightSurface: boolean;
+  prayerEnabled: boolean;
+  prayerCity: string;
+  prayerTimings: PrayerEntry[];
+  nextPrayer: NextPrayerInfo | null;
+  prayerLoading: boolean;
+  prayerError: string | null;
   onAddAgenda: (dateKey: string, time: string, title: string) => void;
   onToggleAgenda: (id: string) => void;
   onDeleteAgenda: (id: string) => void;
@@ -18,6 +31,12 @@ export const CalendarSection: React.FC<CalendarSectionProps> = ({
   items,
   accentColor,
   isLightSurface,
+  prayerEnabled,
+  prayerCity,
+  prayerTimings,
+  nextPrayer,
+  prayerLoading,
+  prayerError,
   onAddAgenda,
   onToggleAgenda,
   onDeleteAgenda,
@@ -28,10 +47,9 @@ export const CalendarSection: React.FC<CalendarSectionProps> = ({
   const [newTime, setNewTime] = useState('10:00');
   const [newTitle, setNewTitle] = useState('');
 
-  // Clean 7-day horizontal week strip centered around current week + weekOffset
   const weekDays = useMemo(() => {
     const base = new Date(now);
-    const dayOfWeek = (base.getDay() + 6) % 7; // Mon = 0 .. Sun = 6
+    const dayOfWeek = (base.getDay() + 6) % 7;
     const monday = new Date(base);
     monday.setDate(base.getDate() - dayOfWeek + weekOffset * 7);
 
@@ -77,13 +95,14 @@ export const CalendarSection: React.FC<CalendarSectionProps> = ({
 
   const textPrimary = isLightSurface ? 'text-slate-900' : 'text-white';
   const textSecondary = isLightSurface ? 'text-slate-600' : 'text-zinc-500';
+  const borderCls = isLightSurface ? 'border-slate-900/10' : 'border-white/10';
   const inputCls = isLightSurface
     ? 'bg-slate-900/5 text-slate-900 placeholder:text-slate-400'
     : 'bg-white/[0.04] text-white placeholder:text-white/30';
 
   return (
     <div
-      className="flex flex-col justify-between gap-3 w-full min-w-0"
+      className="flex flex-col justify-between gap-2.5 w-full min-w-0"
       onClick={(e) => e.stopPropagation()}
     >
       {/* Top: Clean Date Title + Minimal Week Arrows */}
@@ -120,7 +139,74 @@ export const CalendarSection: React.FC<CalendarSectionProps> = ({
         </div>
       </div>
 
-      {/* Minimal 7-Day Week Strip (no dense table) */}
+      {/* Optional Daily Prayer Times Strip (Only when prayerEnabled is ON) */}
+      {prayerEnabled && (
+        <div className={`pb-2 border-b space-y-1.5 ${borderCls}`}>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Compass
+                strokeWidth={1.75}
+                className="w-3 h-3 shrink-0"
+                style={{ color: accentColor }}
+              />
+              {prayerLoading ? (
+                <span className={`text-[10px] ${textSecondary}`}>
+                  Memuat jadwal {prayerCity}...
+                </span>
+              ) : prayerError ? (
+                <span className="text-[10px] text-rose-400 truncate">
+                  {prayerError}
+                </span>
+              ) : nextPrayer ? (
+                <span className={`text-[10.5px] font-medium truncate ${textPrimary}`}>
+                  {nextPrayer.name} {nextPrayer.time}{' '}
+                  <span className={`font-normal ${textSecondary}`}>
+                    · {prayerCity}
+                  </span>
+                </span>
+              ) : null}
+            </div>
+
+            {nextPrayer && !prayerLoading && !prayerError && (
+              <span
+                className="text-[10px] font-medium tabular-nums shrink-0"
+                style={{ color: accentColor }}
+              >
+                {nextPrayer.countdownLabel} lagi
+              </span>
+            )}
+          </div>
+
+          {prayerTimings.length > 0 && (
+            <div className="grid grid-cols-5 gap-1 text-center">
+              {prayerTimings.map((p) => {
+                const isNext = nextPrayer?.name === p.name && !nextPrayer.isTomorrow;
+                return (
+                  <div key={p.name} className="leading-tight">
+                    <span
+                      className={`block text-[8.5px] ${
+                        isNext ? 'font-medium' : textSecondary
+                      }`}
+                      style={isNext ? { color: accentColor } : undefined}
+                    >
+                      {p.name}
+                    </span>
+                    <span
+                      className={`block text-[9.5px] tabular-nums ${
+                        isNext ? textPrimary : textSecondary
+                      }`}
+                    >
+                      {p.time}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Minimal 7-Day Week Strip */}
       <div className="grid grid-cols-7 gap-1 text-center">
         {weekDays.map((day) => {
           const isSelected = day.dateKey === selectedDateKey;
@@ -166,8 +252,8 @@ export const CalendarSection: React.FC<CalendarSectionProps> = ({
         })}
       </div>
 
-      {/* Airy Agenda List (2-3 clean lines) */}
-      <div className="dragonland-scroll max-h-[54px] overflow-y-auto space-y-1.5 pr-0.5">
+      {/* Airy Custom Agenda / Reminder List */}
+      <div className="dragonland-scroll max-h-[52px] overflow-y-auto space-y-1.5 pr-0.5">
         {selectedDayItems.length === 0 ? (
           <p className={`text-[11px] py-1 ${textSecondary}`}>
             Tidak ada agenda hari ini
@@ -223,7 +309,7 @@ export const CalendarSection: React.FC<CalendarSectionProps> = ({
         )}
       </div>
 
-      {/* Clean Borderless Add Row */}
+      {/* Add Custom Reminder Row */}
       <form onSubmit={handleSubmit} className="flex items-center gap-1.5">
         <input
           type="time"

@@ -1,4 +1,4 @@
-import React, { CSSProperties } from 'react';
+import React, { CSSProperties, useEffect, useState } from 'react';
 import { motion } from 'framer-motion';
 import {
   Crosshair,
@@ -13,6 +13,7 @@ import { ACCENT_SWATCHES, THEME_PRESETS } from '../hooks/useThemeSettings';
 import {
   AppUpdateInfo,
   LayoutMode,
+  SatelliteId,
   ThemePresetId,
   ThemeSettings,
 } from '../types/dragonland';
@@ -34,6 +35,11 @@ interface SettingsPanelProps {
   onChangeGlassOpacity: (opacity: number) => void;
   onToggleGlowMode: (enabled: boolean) => void;
   onChangeStandbyWidth: (width: number) => void;
+  onChangeMaxSatellites: (max: 1 | 2 | 3) => void;
+  onToggleSatellite: (id: SatelliteId, enabled: boolean) => void;
+  onTogglePrayerEnabled: (enabled: boolean) => void;
+  onChangePrayerCity: (city: string) => void;
+  onToggleWindowsNotifications: (enabled: boolean) => void;
   onToggleMiniLyricsInIdle: (enabled: boolean) => void;
   onToggleDefaultFocusMode: (enabled: boolean) => void;
   onToggleAutoHideOnBrowse: (enabled: boolean) => void;
@@ -82,6 +88,11 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   onChangeGlassOpacity,
   onToggleGlowMode,
   onChangeStandbyWidth,
+  onChangeMaxSatellites,
+  onToggleSatellite,
+  onTogglePrayerEnabled,
+  onChangePrayerCity,
+  onToggleWindowsNotifications,
   onToggleMiniLyricsInIdle,
   onToggleDefaultFocusMode,
   onToggleAutoHideOnBrowse,
@@ -94,6 +105,12 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   onLayoutUpdate,
   onColorPickerActiveChange,
 }) => {
+  const [cityDraft, setCityDraft] = useState(settings.prayerCity);
+
+  useEffect(() => {
+    setCityDraft(settings.prayerCity);
+  }, [settings.prayerCity]);
+
   const textPrimary = isLightSurface ? 'text-slate-900' : 'text-white';
   const textSecondary = isLightSurface ? 'text-slate-500' : 'text-zinc-500';
   const divideCls = isLightSurface ? 'divide-slate-900/10' : 'divide-white/10';
@@ -103,9 +120,19 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const cardCls = isLightSurface
     ? 'bg-slate-900/5 border-slate-900/10 hover:bg-slate-900/8'
     : 'bg-white/[0.03] border-white/[0.08] hover:bg-white/[0.06]';
+  const inputCls = isLightSurface
+    ? 'bg-slate-900/5 border-slate-900/10 text-slate-900 placeholder:text-slate-400'
+    : 'bg-white/[0.04] border-white/10 text-white placeholder:text-white/30';
 
   const corePresets = THEME_PRESETS.filter((p) => p.id !== 'custom');
   const standbyPct = ((settings.standbyWidth - 140) / (260 - 140)) * 100;
+
+  const satelliteItems: Array<{ id: SatelliteId; label: string }> = [
+    { id: 'audio', label: 'Audio' },
+    { id: 'battery', label: 'Baterai' },
+    { id: 'wifi', label: 'Wi-Fi' },
+    { id: 'reminder', label: 'Agenda' },
+  ];
 
   return (
     <motion.div
@@ -117,7 +144,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
       onAnimationComplete={onLayoutUpdate}
       onClick={(e) => e.stopPropagation()}
       style={panelStyle}
-      className={`mt-2.5 pointer-events-auto w-[580px] overflow-visible rounded-2xl p-3.5 text-left ${
+      className={`mt-2.5 pointer-events-auto w-[640px] overflow-visible rounded-2xl p-3.5 text-left ${
         isGlass ? 'backdrop-blur-md' : ''
       }`}
     >
@@ -149,8 +176,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
 
       {/* 3-Column Landscape Grid (No Scrollbar) */}
       <div className={`grid grid-cols-3 divide-x ${divideCls}`}>
-        {/* KOLOM 1: Gaya & Posisi */}
-        <div className="pr-3.5 space-y-2.5">
+        {/* KOLOM 1: Gaya, Standby & Satellite Pills */}
+        <div className="pr-3.5 space-y-2">
           <h3
             className={`text-[9.5px] font-medium uppercase tracking-wider ${textSecondary}`}
           >
@@ -170,7 +197,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   key={opt.id}
                   type="button"
                   onClick={() => onSelectLayoutMode(opt.id)}
-                  className={`flex flex-col items-center gap-1.5 p-1.5 rounded-xl border transition-all cursor-pointer ${cardCls}`}
+                  className={`flex flex-col items-center gap-1 p-1.5 rounded-xl border transition-all cursor-pointer ${cardCls}`}
                   style={
                     active
                       ? {
@@ -182,7 +209,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                       : undefined
                   }
                 >
-                  <div className="w-9 h-4.5 rounded bg-black/40 border border-white/10 flex justify-center items-start overflow-hidden">
+                  <div className="w-9 h-4 rounded bg-black/40 border border-white/10 flex justify-center items-start overflow-hidden">
                     {opt.id === 'attached' ? (
                       <span
                         className="w-5 h-2 rounded-b-sm"
@@ -239,7 +266,75 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             </div>
           </div>
 
-          <div className="space-y-1">
+          {/* Satellite Pills Config */}
+          <div className={`pt-1.5 border-t space-y-1.5 ${dividerBorderCls}`}>
+            <div className="flex items-center justify-between">
+              <span className={`text-[9.5px] font-medium ${textSecondary}`}>
+                Satellite Pills
+              </span>
+              <div className="flex items-center gap-1">
+                {([1, 2, 3] as const).map((cnt) => {
+                  const selected = settings.maxSatellites === cnt;
+                  return (
+                    <button
+                      key={cnt}
+                      type="button"
+                      onClick={() => onChangeMaxSatellites(cnt)}
+                      className={`w-4.5 h-4 rounded text-[9px] font-medium border transition-colors cursor-pointer ${
+                        selected ? textPrimary : textSecondary
+                      }`}
+                      style={
+                        selected
+                          ? {
+                              borderColor: accentColor,
+                              backgroundColor: `${accentColor}22`,
+                            }
+                          : { borderColor: 'rgba(113,113,122,0.25)' }
+                      }
+                    >
+                      {cnt}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-1">
+              {satelliteItems.map((sat) => {
+                const enabled = settings.satellites[sat.id];
+                return (
+                  <button
+                    key={sat.id}
+                    type="button"
+                    onClick={() => onToggleSatellite(sat.id, !enabled)}
+                    className={`flex items-center justify-between px-1.5 py-1 rounded-md border text-[9.5px] transition-colors cursor-pointer ${
+                      enabled ? textPrimary : textSecondary
+                    }`}
+                    style={
+                      enabled
+                        ? {
+                            borderColor: `${accentColor}66`,
+                            backgroundColor: `${accentColor}16`,
+                          }
+                        : { borderColor: 'rgba(113,113,122,0.2)' }
+                    }
+                  >
+                    <span>{sat.label}</span>
+                    <span
+                      className="w-1.5 h-1.5 rounded-full"
+                      style={{
+                        backgroundColor: enabled
+                          ? accentColor
+                          : 'rgba(113,113,122,0.45)',
+                      }}
+                    />
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="space-y-1 pt-0.5">
             <button
               type="button"
               onClick={() =>
@@ -276,15 +371,15 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           </div>
         </div>
 
-        {/* KOLOM 2: Tema, Warna & Efek Glow */}
-        <div className="px-3.5 space-y-2.5">
+        {/* KOLOM 2: Tema, Warna, Glow Mode & Jadwal Sholat */}
+        <div className="px-3.5 space-y-2">
           <h3
             className={`text-[9.5px] font-medium uppercase tracking-wider ${textSecondary}`}
           >
-            Tema & Efek
+            Tema & Fitur Opsional
           </h3>
 
-          {/* Presets: Pure Black, Matte Slate, Subtle Glass */}
+          {/* Presets */}
           <div className="grid grid-cols-3 gap-1">
             {corePresets.map((preset) => {
               const active = settings.preset === preset.id;
@@ -323,7 +418,6 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             })}
           </div>
 
-          {/* Transparency Slider (when Subtle Glass active) */}
           {settings.preset === 'frosted-glassy' ? (
             <div>
               <div className="flex items-center justify-between mb-1">
@@ -377,9 +471,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             </div>
           )}
 
-          {/* Accent Color Swatches + Custom Color Picker */}
+          {/* Accent Color Swatches + Picker */}
           <div>
-            <span className={`block text-[9.5px] mb-1.5 ${textSecondary}`}>
+            <span className={`block text-[9.5px] mb-1 ${textSecondary}`}>
               Accent Color
             </span>
             <div className="flex items-center justify-between gap-1">
@@ -416,7 +510,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             </div>
           </div>
 
-          {/* Toggle Glow Mode: On / Off */}
+          {/* Toggle Glow Mode */}
           <button
             type="button"
             onClick={() => onToggleGlowMode(!settings.glowMode)}
@@ -443,6 +537,46 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               glowMode={settings.glowMode}
             />
           </button>
+
+          {/* Optional Feature: Jadwal Sholat & Pengingat */}
+          <div className={`pt-1.5 border-t space-y-1.5 ${dividerBorderCls}`}>
+            <button
+              type="button"
+              onClick={() => onTogglePrayerEnabled(!settings.prayerEnabled)}
+              className="w-full flex items-center justify-between cursor-pointer"
+            >
+              <span className={`text-[10px] leading-tight ${textPrimary}`}>
+                Jadwal Sholat & Pengingat
+              </span>
+              <FlatToggle
+                checked={settings.prayerEnabled}
+                accentColor={accentColor}
+                glowMode={settings.glowMode}
+              />
+            </button>
+
+            <div className="flex items-center gap-1.5">
+              <span className={`text-[9.5px] shrink-0 ${textSecondary}`}>
+                Kota
+              </span>
+              <input
+                type="text"
+                value={cityDraft}
+                disabled={!settings.prayerEnabled}
+                onChange={(e) => setCityDraft(e.target.value)}
+                onBlur={() => onChangePrayerCity(cityDraft)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    onChangePrayerCity(cityDraft);
+                  }
+                }}
+                placeholder="Pontianak"
+                maxLength={32}
+                className={`flex-1 min-w-0 text-[10px] px-2 py-0.5 rounded-md border outline-none disabled:opacity-40 ${inputCls}`}
+              />
+            </div>
+          </div>
         </div>
 
         {/* KOLOM 3: Kontrol, App Updates & Sistem */}
@@ -466,6 +600,25 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               </span>
               <FlatToggle
                 checked={settings.defaultFocusMode}
+                accentColor={accentColor}
+                glowMode={settings.glowMode}
+              />
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                onToggleWindowsNotifications(
+                  !settings.windowsNotificationsEnabled
+                )
+              }
+              className="w-full flex items-center justify-between py-0.5 cursor-pointer"
+            >
+              <span className={`text-[10px] leading-tight ${textPrimary}`}>
+                Notifikasi Windows di Notch
+              </span>
+              <FlatToggle
+                checked={settings.windowsNotificationsEnabled}
                 accentColor={accentColor}
                 glowMode={settings.glowMode}
               />

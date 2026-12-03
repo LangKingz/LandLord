@@ -7,8 +7,20 @@ export interface HitRect {
 
 export interface InteractiveRegionsPayload {
   capsule: HitRect | null;
+  satellites: HitRect[];
   settings: HitRect | null;
   isDragging: boolean;
+}
+
+export interface SystemTelemetryPayload {
+  hasBattery: boolean;
+  batteryPercent: number;
+  isCharging: boolean;
+  networkConnected: boolean;
+  networkType: 'wifi' | 'ethernet' | 'offline';
+  networkName: string;
+  pingMs: number | null;
+  timestamp: number;
 }
 
 export interface CursorTrackingPayload {
@@ -41,7 +53,23 @@ export interface WindowsMediaState {
   position: number;
   duration: number;
   sourceApp: string;
+  albumArt?: string;
   updatedAt: number;
+}
+
+export interface WifiConnectedEvent {
+  ssid: string;
+  networkName: string;
+  pingMs: number | null;
+  timestamp: number;
+}
+
+export interface WindowsNotificationPayload {
+  id: number;
+  appName: string;
+  title: string;
+  body: string;
+  timestamp: number;
 }
 
 export interface VolumeState {
@@ -93,6 +121,17 @@ export interface DragonlandBridge extends ElectronMediaAPI {
   onSystemStats: (
     callback: (stats: SystemStatsPayload) => void
   ) => () => void;
+  getTelemetry: () => Promise<SystemTelemetryPayload>;
+  onTelemetryUpdate: (
+    callback: (telemetry: SystemTelemetryPayload) => void
+  ) => () => void;
+  onWifiConnected: (
+    callback: (event: WifiConnectedEvent) => void
+  ) => () => void;
+  onWindowsNotification: (
+    callback: (notif: WindowsNotificationPayload) => void
+  ) => () => void;
+  copyToClipboard: (text: string) => Promise<boolean>;
   getAppVersion: () => Promise<string>;
   checkForUpdates: () => Promise<AppUpdateInfo>;
   openExternal: (url: string) => Promise<boolean>;
@@ -100,10 +139,21 @@ export interface DragonlandBridge extends ElectronMediaAPI {
   quitApp: () => void;
 }
 
+export interface EyeDropperResult {
+  sRGBHex: string;
+}
+
+export interface EyeDropperConstructor {
+  new (): {
+    open: (options?: { signal?: AbortSignal }) => Promise<EyeDropperResult>;
+  };
+}
+
 declare global {
   interface Window {
     dragonland?: DragonlandBridge;
     electronAPI?: ElectronMediaAPI;
+    EyeDropper?: EyeDropperConstructor;
   }
 }
 
@@ -117,6 +167,15 @@ export type LayoutMode = 'attached' | 'floating';
 
 export type SectionTabId = 'media' | 'calendar' | 'focus' | 'system';
 
+export type SatelliteId = 'audio' | 'battery' | 'wifi' | 'reminder';
+
+export interface SatellitePreferences {
+  audio: boolean;
+  battery: boolean;
+  wifi: boolean;
+  reminder: boolean;
+}
+
 export interface ThemeSettings {
   preset: ThemePresetId;
   layoutMode: LayoutMode;
@@ -125,10 +184,28 @@ export interface ThemeSettings {
   glassOpacity: number;
   glowMode: boolean;
   standbyWidth: number;
+  maxSatellites: 1 | 2 | 3;
+  satellites: SatellitePreferences;
+  prayerEnabled: boolean;
+  prayerCity: string;
+  windowsNotificationsEnabled: boolean;
   showMiniLyricsInIdle: boolean;
   defaultFocusMode: boolean;
   autoHideOnBrowse: boolean;
   autoCheckUpdates: boolean;
+}
+
+export interface PrayerEntry {
+  name: string;
+  time: string; // HH:MM
+}
+
+export interface NextPrayerInfo {
+  name: string;
+  time: string;
+  remainingMinutes: number;
+  countdownLabel: string;
+  isTomorrow: boolean;
 }
 
 export interface LyricLine {

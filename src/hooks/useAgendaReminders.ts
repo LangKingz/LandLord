@@ -90,9 +90,48 @@ export function useAgendaReminders(now: Date) {
     });
   }, [items, now]);
 
+  const nextAgenda = useMemo(() => {
+    const todayKey = formatDateKey(now);
+    const nowMinutes = now.getHours() * 60 + now.getMinutes();
+
+    let best: {
+      title: string;
+      time: string;
+      remainingMinutes: number;
+      countdownLabel: string;
+    } | null = null;
+
+    for (const item of items) {
+      if (item.done || item.dateKey !== todayKey) continue;
+      const [hStr, mStr] = item.time.split(':');
+      const h = Number(hStr);
+      const m = Number(mStr);
+      if (!Number.isFinite(h) || !Number.isFinite(m)) continue;
+      const diff = h * 60 + m - nowMinutes;
+      if (diff < -5) continue;
+      if (!best || diff < best.remainingMinutes) {
+        const countdownLabel =
+          diff <= 0
+            ? 'Sekarang'
+            : diff >= 60
+              ? `${Math.floor(diff / 60)}j ${diff % 60}m`
+              : `${diff}m`;
+        best = {
+          title: item.title,
+          time: item.time,
+          remainingMinutes: diff,
+          countdownLabel,
+        };
+      }
+    }
+
+    return best;
+  }, [items, now]);
+
   return {
     items,
     hasUpcomingAgenda,
+    nextAgenda,
     addAgenda,
     toggleAgenda,
     deleteAgenda,

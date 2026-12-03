@@ -1,33 +1,63 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
+  Bell,
   CalendarDays,
   Cpu,
   Moon,
   Music,
   Pin,
+  Pipette,
   Settings,
   Timer,
   Volume,
   Volume1,
   Volume2,
   VolumeX,
+  Wifi,
 } from 'lucide-react';
 import { CalendarSection } from './components/CalendarSection';
 import { DragonBotAvatar } from './components/DragonBotAvatar';
 import { FocusSection } from './components/FocusSection';
 import { MediaSection } from './components/MediaSection';
+import { SatellitePill } from './components/SatellitePills';
 import { SettingsPanel } from './components/SettingsPanel';
 import { SystemSection } from './components/SystemSection';
 import { useAgendaReminders } from './hooks/useAgendaReminders';
 import { useCursorTracking } from './hooks/useCursorTracking';
 import { usePomodoroTimer } from './hooks/usePomodoroTimer';
+import { usePrayerSchedule } from './hooks/usePrayerSchedule';
 import { useSyncedLyrics } from './hooks/useSyncedLyrics';
+import { useSystemStats } from './hooks/useSystemStats';
 import { useSystemVolume } from './hooks/useSystemVolume';
+import { useTelemetry } from './hooks/useTelemetry';
 import { useThemeSettings } from './hooks/useThemeSettings';
 import { useWindowContext } from './hooks/useWindowContext';
 import { useWindowsMedia } from './hooks/useWindowsMedia';
-import { HitRect, SectionTabId } from './types/dragonland';
+import {
+  AppUpdateInfo,
+  HitRect,
+  SatelliteId,
+  SectionTabId,
+  TodoItem,
+  WindowsNotificationPayload,
+} from './types/dragonland';
+
+function readFirstPendingTodo(): string | null {
+  try {
+    const raw = window.localStorage.getItem('dragonland_todos_v1');
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return null;
+    const firstPending = parsed.find(
+      (t): t is TodoItem =>
+        Boolean(t) && typeof t.text === 'string' && !t.done && t.text.trim().length > 0
+    );
+    return firstPending ? firstPending.text.trim() : null;
+  } catch {
+    return null;
+  }
+}
 
 const SECTION_TABS: Array<{
   id: SectionTabId;
@@ -101,17 +131,32 @@ export function App() {
     setBackgroundColor,
     setAccentColor,
     setGlassOpacity,
+    setGlowMode,
+    setStandbyWidth,
+    setMaxSatellites,
+    setSatelliteEnabled,
+    setPrayerEnabled,
+    setPrayerCity,
+    setWindowsNotificationsEnabled,
     setShowMiniLyricsInIdle,
     setDefaultFocusMode,
     setAutoHideOnBrowse,
+    setAutoCheckUpdates,
     resetTheme,
   } = useThemeSettings();
 
   const [now, setNow] = useState(() => new Date());
   const agenda = useAgendaReminders(now);
+  const prayerSchedule = usePrayerSchedule(
+    settings.prayerEnabled,
+    settings.prayerCity,
+    now
+  );
   const pomodoro = usePomodoroTimer();
   const media = useWindowsMedia();
   const sysVolume = useSystemVolume();
+  const sysStats = useSystemStats();
+  const { telemetry, chargingFlash, wifiConnectedToast } = useTelemetry();
   const windowContext = useWindowContext();
   const lyrics = useSyncedLyrics(media.title, media.artist, media.position);
 
@@ -123,74 +168,206 @@ export function App() {
     () => settings.defaultFocusMode
   );
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [appVersion, setAppVersion] = useState('1.0.0');
+  const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
+  const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
+  const [topPendingTodo, setTopPendingTodo] = useState<string | null>(
+    readFirstPendingTodo
+  );
+  const [copiedToast, setCopiedToast] = useState<{
+    text: string;
+    swatch: string;
+  } | null>(null);
+  const [windowsNotifToast, setWindowsNotifToast] =
+    useState<WindowsNotificationPayload | null>(null);
+  const hasAutoCheckedRef = useRef(false);
+  const copiedToastTimerRef = useRef<number | null>(null);
+  const windowsNotifTimerRef = useRef<number | null>(null);
+  const notifEnabledRef = useRef(settings.windowsNotificationsEnabled);
+  const focusModeRef = useRef(isFocusMode);
+  notifEnabledRef.current = settings.windowsNotificationsEnabled;
+  focusModeRef.current = isFocusMode;
 
   const capsuleRef = useRef<HTMLDivElement | null>(null);
   const settingsRef = useRef<HTMLDivElement | null>(null);
+  const satelliteElsRef = useRef<Partial<Record<SatelliteId, HTMLElement | null>>>({});
   const isDraggingRef = useRef(false);
   const isColorPickerOpenRef = useRef(false);
   const isPinnedRef = useRef(isPinned);
   const lastSentRef = useRef<{
     capsule: HitRect | null;
+    satellites: HitRect[];
     settings: HitRect | null;
     isDragging: boolean;
-  }>({ capsule: null, settings: null, isDragging: false });
+  }>({ capsule: null, satellites: [], settings: null, isDragging: false });
 
   isPinnedRef.current = isPinned;
 
   const isExpanded = isHovered || isPinned || isSettingsOpen;
-  const isVolumeHudVisible =
-    !isExpanded && sysVolume.showVolumeHud && (!isFocusMode || isHovered);
-  const isStealthPeek =
-    !isExpanded &&
-    !isVolumeHudVisible &&
-    settings.autoHideOnBrowse &&
-    windowContext.shouldAutoHide;
-  const isSlimFocus =
-    !isExpanded && !isVolumeHudVisible && !isStealthPeek && isFocusMode;
-
   const isFloating = computed.isFloating;
   const effectiveMuted = sysVolume.isMuted || sysVolume.level === 0;
   const clockLabel = formatDigitalClock(now);
 
+  const reminderPillText = pomodoro.isRunning
+    ? formatMiniTimer(pomodoro.secondsLeft)
+    : settings.prayerEnabled && prayerSchedule.nextPrayer
+      ? `${prayerSchedule.nextPrayer.name} · ${prayerSchedule.nextPrayer.countdownLabel}`
+      : agenda.nextAgenda
+        ? `${agenda.nextAgenda.title} · ${agenda.nextAgenda.countdownLabel}`
+        : topPendingTodo ?? '';
+
+  const candidateSatellites: SatelliteId[] = [];
+  if (settings.satellites.audio && media.status === 'Playing') {
+    candidateSatellites.push('audio');
+  }
+  if (settings.satellites.battery) {
+    candidateSatellites.push('battery');
+  }
+  if (settings.satellites.wifi) {
+    candidateSatellites.push('wifi');
+  }
+  if (settings.satellites.reminder && reminderPillText) {
+    candidateSatellites.push('reminder');
+  }
+
+  const visibleSatellites = candidateSatellites.slice(0, settings.maxSatellites);
+  const wifiHandledByPill =
+    visibleSatellites.includes('wifi') &&
+    !(settings.autoHideOnBrowse && windowContext.shouldAutoHide) &&
+    !isFocusMode;
+
+  const activeCapsuleToast = copiedToast
+    ? {
+        text: copiedToast.text,
+        subText: '',
+        swatch: copiedToast.swatch,
+        kind: 'color' as const,
+      }
+    : windowsNotifToast
+      ? {
+          text: windowsNotifToast.title || windowsNotifToast.appName,
+          subText: windowsNotifToast.body
+            ? `${windowsNotifToast.appName} • ${windowsNotifToast.body}`
+            : windowsNotifToast.appName,
+          swatch: undefined,
+          kind: 'notif' as const,
+        }
+      : wifiConnectedToast && !wifiHandledByPill
+        ? {
+            text: `Terhubung • ${wifiConnectedToast.ssid}`,
+            subText: '',
+            swatch: undefined,
+            kind: 'wifi' as const,
+          }
+        : prayerSchedule.activeAdzan
+          ? {
+              text: `Waktu ${prayerSchedule.activeAdzan.name} · ${prayerSchedule.activeAdzan.time}`,
+              subText: '',
+              swatch: undefined,
+              kind: 'adzan' as const,
+            }
+          : null;
+
+  const isToastOverlayVisible = !isExpanded && Boolean(activeCapsuleToast);
+  const isVolumeHudVisible =
+    !isExpanded &&
+    !isToastOverlayVisible &&
+    sysVolume.showVolumeHud &&
+    (!isFocusMode || isHovered);
+  const isStealthPeek =
+    !isExpanded &&
+    !isToastOverlayVisible &&
+    !isVolumeHudVisible &&
+    settings.autoHideOnBrowse &&
+    windowContext.shouldAutoHide;
+  const isSlimFocus =
+    !isExpanded &&
+    !isToastOverlayVisible &&
+    !isVolumeHudVisible &&
+    !isStealthPeek &&
+    isFocusMode;
+
   const isStandbyPlaying =
     !isExpanded &&
+    !isToastOverlayVisible &&
     !isVolumeHudVisible &&
     !isStealthPeek &&
     !isSlimFocus &&
     media.status === 'Playing';
 
+  const showStandbyLyricsStrip =
+    isStandbyPlaying && settings.showMiniLyricsInIdle;
+
   const hasStandbyLyric =
-    isStandbyPlaying &&
-    settings.showMiniLyricsInIdle &&
+    showStandbyLyricsStrip &&
     lyrics.mode === 'synced' &&
     Boolean(lyrics.activeLyricText);
 
   const standbyMarqueeLabel = media.artist
     ? `${media.title}  —  ${media.artist}`
     : media.title || 'Playing';
+  const showSatellites =
+    !isExpanded &&
+    !isToastOverlayVisible &&
+    !isVolumeHudVisible &&
+    !isStealthPeek &&
+    !isSlimFocus &&
+    visibleSatellites.length > 0;
 
-  // Report settled bounding boxes of capsule + SettingsPanel to Electron main.ts
+  const leftSatellites = showSatellites
+    ? visibleSatellites.filter((_, idx) => idx % 2 === 1)
+    : [];
+  const rightSatellites = showSatellites
+    ? visibleSatellites.filter((_, idx) => idx % 2 === 0)
+    : [];
+  const hasAudioSatellite =
+    showSatellites && visibleSatellites.includes('audio');
+
+  const registerSatelliteRef = useCallback(
+    (id: SatelliteId, el: HTMLElement | null) => {
+      satelliteElsRef.current[id] = el;
+    },
+    []
+  );
+
+  // Report settled bounding boxes of center capsule + active satellite pills + SettingsPanel to Electron main.ts
   const syncHitRects = useCallback(() => {
     const capsule = toHitRect(capsuleRef.current);
+    const satellites: HitRect[] = showSatellites
+      ? visibleSatellites
+          .map((id) => toHitRect(satelliteElsRef.current[id] ?? null))
+          .filter((r): r is HitRect => r !== null)
+      : [];
     const settingsRect = isSettingsOpen ? toHitRect(settingsRef.current) : null;
     const isDragging = isDraggingRef.current;
 
     const prev = lastSentRef.current;
+    const sameSatellites =
+      prev.satellites.length === satellites.length &&
+      prev.satellites.every((r, idx) => sameRect(r, satellites[idx] ?? null));
+
     if (
       sameRect(prev.capsule, capsule) &&
+      sameSatellites &&
       sameRect(prev.settings, settingsRect) &&
       prev.isDragging === isDragging
     ) {
       return;
     }
 
-    lastSentRef.current = { capsule, settings: settingsRect, isDragging };
+    lastSentRef.current = {
+      capsule,
+      satellites,
+      settings: settingsRect,
+      isDragging,
+    };
     window.dragonland?.updateHitRects({
       capsule,
+      satellites,
       settings: settingsRect,
       isDragging,
     });
-  }, [isSettingsOpen]);
+  }, [isSettingsOpen, showSatellites, visibleSatellites]);
 
   // Subscribe to hysteresis-protected hover state from Electron main.ts
   useEffect(() => {
@@ -217,6 +394,10 @@ export function App() {
     });
 
     if (capsuleRef.current) observer.observe(capsuleRef.current);
+    for (const id of visibleSatellites) {
+      const satEl = satelliteElsRef.current[id];
+      if (satEl) observer.observe(satEl);
+    }
     if (isSettingsOpen && settingsRef.current) {
       observer.observe(settingsRef.current);
     }
@@ -228,6 +409,7 @@ export function App() {
   }, [
     syncHitRects,
     isExpanded,
+    isToastOverlayVisible,
     isVolumeHudVisible,
     isStealthPeek,
     isSettingsOpen,
@@ -236,8 +418,18 @@ export function App() {
     activeTab,
     showLyrics,
     isStandbyPlaying,
+    showSatellites,
+    visibleSatellites.join(','),
+    telemetry.batteryPercent,
+    telemetry.pingMs,
+    telemetry.networkName,
+    wifiConnectedToast,
+    windowsNotifToast,
     settings.layoutMode,
     settings.preset,
+    settings.standbyWidth,
+    settings.glowMode,
+    settings.prayerEnabled,
   ]);
 
   // Track pointer dragging & release color picker flag safely on window focus
@@ -273,12 +465,142 @@ export function App() {
     };
   }, [syncHitRects]);
 
+  // Fetch app version & auto-check updates if enabled
+  const handleCheckForUpdates = useCallback(async () => {
+    if (!window.dragonland || isCheckingUpdate) return;
+    setIsCheckingUpdate(true);
+    try {
+      const info = await window.dragonland.checkForUpdates();
+      setUpdateInfo(info);
+    } finally {
+      setIsCheckingUpdate(false);
+    }
+  }, [isCheckingUpdate]);
+
+  const handleOpenDownloadPage = useCallback((url: string) => {
+    if (!url) return;
+    void window.dragonland?.openExternal(url);
+  }, []);
+
+  useEffect(() => {
+    void window.dragonland?.getAppVersion().then((v) => {
+      if (v) setAppVersion(v);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!settings.autoCheckUpdates || hasAutoCheckedRef.current) return;
+    hasAutoCheckedRef.current = true;
+    const t = window.setTimeout(() => {
+      void handleCheckForUpdates();
+    }, 1800);
+    return () => window.clearTimeout(t);
+  }, [settings.autoCheckUpdates, handleCheckForUpdates]);
+
+  // Sync top pending To-Do item for Reminder satellite pill
+  useEffect(() => {
+    const syncTodo = () => setTopPendingTodo(readFirstPendingTodo());
+    window.addEventListener('dragonland-todos-updated', syncTodo);
+    window.addEventListener('storage', syncTodo);
+    return () => {
+      window.removeEventListener('dragonland-todos-updated', syncTodo);
+      window.removeEventListener('storage', syncTodo);
+    };
+  }, []);
+
+  // Screen Eyedropper handler -> pick HEX color, copy to clipboard, and show short toast
+  const handlePickScreenColor = useCallback(
+    async (e: React.MouseEvent) => {
+      e.stopPropagation();
+      if (!window.EyeDropper) {
+        setCopiedToast({ text: 'Eyedropper unsupported', swatch: '#EF4444' });
+        if (copiedToastTimerRef.current !== null) {
+          window.clearTimeout(copiedToastTimerRef.current);
+        }
+        copiedToastTimerRef.current = window.setTimeout(() => {
+          setCopiedToast(null);
+        }, 2500);
+        return;
+      }
+
+      isColorPickerOpenRef.current = true;
+      isDraggingRef.current = true;
+      syncHitRects();
+
+      try {
+        window.focus();
+        const dropper = new window.EyeDropper();
+        const result = await dropper.open();
+        const hex = result.sRGBHex.toUpperCase();
+
+        const copiedByElectron =
+          await window.dragonland?.copyToClipboard(hex);
+        if (!copiedByElectron) {
+          await navigator.clipboard?.writeText(hex);
+        }
+
+        setCopiedToast({ text: `Copied ${hex}`, swatch: hex });
+        if (copiedToastTimerRef.current !== null) {
+          window.clearTimeout(copiedToastTimerRef.current);
+        }
+        copiedToastTimerRef.current = window.setTimeout(() => {
+          setCopiedToast(null);
+          copiedToastTimerRef.current = null;
+        }, 2800);
+      } catch {
+        // User pressed Esc or aborted screen color picking
+      } finally {
+        isDraggingRef.current = false;
+        isColorPickerOpenRef.current = false;
+        syncHitRects();
+      }
+    },
+    [syncHitRects]
+  );
+
+  // Windows Toast Notification Listener (active when enabled and not in Focus Mode)
+  useEffect(() => {
+    const api = window.dragonland;
+    if (!api?.onWindowsNotification) return;
+
+    return api.onWindowsNotification((notif) => {
+      if (!notifEnabledRef.current || focusModeRef.current) return;
+      setWindowsNotifToast(notif);
+      if (windowsNotifTimerRef.current !== null) {
+        window.clearTimeout(windowsNotifTimerRef.current);
+      }
+      windowsNotifTimerRef.current = window.setTimeout(() => {
+        setWindowsNotifToast(null);
+        windowsNotifTimerRef.current = null;
+      }, 3500);
+    });
+  }, []);
+
+  // Automatically dismiss active Windows notification banner if Focus Mode turns ON or toggle turns OFF
+  useEffect(() => {
+    if (isFocusMode || !settings.windowsNotificationsEnabled) {
+      if (windowsNotifTimerRef.current !== null) {
+        window.clearTimeout(windowsNotifTimerRef.current);
+        windowsNotifTimerRef.current = null;
+      }
+      setWindowsNotifToast(null);
+    }
+  }, [isFocusMode, settings.windowsNotificationsEnabled]);
+
   // Live digital clock update every second
   useEffect(() => {
     const timer = window.setInterval(() => {
       setNow(new Date());
     }, 1000);
-    return () => window.clearInterval(timer);
+    return () => {
+      window.clearInterval(timer);
+      if (copiedToastTimerRef.current !== null) {
+        window.clearTimeout(copiedToastTimerRef.current);
+      }
+      if (windowsNotifTimerRef.current !== null) {
+        window.clearTimeout(windowsNotifTimerRef.current);
+      }
+    };
   }, []);
 
   const handleTogglePin = (e: React.MouseEvent) => {
@@ -337,34 +659,54 @@ export function App() {
     [isHovered, isExpanded, sysVolume]
   );
 
-  // Ultra-minimalist proportions: Standby 170x32 (260x32 playing), Expanded 340px
+  // Ultra-minimalist proportions with configurable Standby Spacing (140px - 260px)
   const targetWidth = isExpanded
-    ? 340
-    : isVolumeHudVisible
-      ? 284
-      : isStealthPeek
-        ? 104
-        : isSlimFocus
-          ? 96
-          : isStandbyPlaying
-            ? 260
-            : 170;
+    ? activeTab === 'focus'
+      ? 372
+      : 340
+    : isToastOverlayVisible
+      ? activeCapsuleToast?.kind === 'notif'
+        ? 296
+        : 240
+      : isVolumeHudVisible
+        ? 284
+        : isStealthPeek
+          ? 104
+          : isSlimFocus
+            ? 96
+            : showStandbyLyricsStrip
+              ? Math.max(240, settings.standbyWidth)
+              : isStandbyPlaying && !hasAudioSatellite
+                ? Math.max(200, settings.standbyWidth)
+                : settings.standbyWidth;
 
   const targetHeight = isExpanded
     ? activeTab === 'media'
-      ? showLyrics
-        ? 268
-        : 186
+      ? media.hasActiveSession
+        ? showLyrics
+          ? 292
+          : 210
+        : showLyrics
+          ? 268
+          : 186
       : activeTab === 'calendar'
-        ? 236
-        : 224
-    : isVolumeHudVisible
-      ? 40
-      : isStealthPeek
-        ? 8
-        : isSlimFocus
-          ? 22
-          : 32;
+        ? settings.prayerEnabled
+          ? 294
+          : 236
+        : activeTab === 'focus'
+          ? 232
+          : 228
+    : isToastOverlayVisible
+      ? activeCapsuleToast?.kind === 'notif'
+        ? 44
+        : 32
+      : isVolumeHudVisible
+        ? 40
+        : isStealthPeek
+          ? 8
+          : isSlimFocus
+            ? 22
+            : 32;
 
   const targetMarginTop = isStealthPeek ? 0 : isFloating ? 10 : 0;
 
@@ -377,7 +719,9 @@ export function App() {
         ? 20
         : isSlimFocus
           ? 11
-          : 16;
+          : activeCapsuleToast?.kind === 'notif'
+            ? 22
+            : 16;
   const bottomRadius = useAttachedShape
     ? isExpanded
       ? 20
@@ -394,11 +738,15 @@ export function App() {
         ? 20
         : isSlimFocus
           ? 11
-          : 16;
+          : activeCapsuleToast?.kind === 'notif'
+            ? 22
+            : 16;
 
   const earSize = isStealthPeek ? 4 : isSlimFocus ? 8 : 14;
   const earBezierK = Number((earSize * 0.55228).toFixed(2));
   const earBezierC1 = Number((earSize - earBezierK).toFixed(2));
+  const satelliteGapPx = useAttachedShape ? 12 : 6;
+  const satelliteTopPx = isFloating ? targetMarginTop : targetMarginTop + 2;
 
   const textPrimary = computed.isLightSurface
     ? 'text-slate-900'
@@ -421,8 +769,43 @@ export function App() {
     /* Outer wrapper stays overflow-visible so shadows, ears, and Settings never clip */
     <div className="w-full h-full flex flex-col items-center justify-start overflow-visible pointer-events-none">
       <div className="relative flex flex-col items-center overflow-visible">
-        {/* Hardware Notch / Floating Capsule */}
-        <motion.div
+        <div className="relative flex items-start justify-center overflow-visible">
+          {/* Left Split Satellite Pills */}
+          <div
+            className="absolute right-full flex items-center justify-end gap-[6px] overflow-visible pointer-events-none"
+            style={{ marginRight: satelliteGapPx, top: satelliteTopPx }}
+          >
+            <AnimatePresence>
+              {leftSatellites.map((satId) => (
+                <SatellitePill
+                  key={satId}
+                  id={satId}
+                  registerRef={registerSatelliteRef}
+                  background={computed.background}
+                  borderColor={computed.borderColor}
+                  accentColor={computed.accent}
+                  isGlass={computed.isGlass}
+                  isLightSurface={computed.isLightSurface}
+                  isFloating={isFloating}
+                  glowMode={computed.glowMode}
+                  isMuted={effectiveMuted}
+                  telemetry={telemetry}
+                  chargingFlash={chargingFlash}
+                  wifiConnectedToast={wifiConnectedToast}
+                  reminderText={reminderPillText}
+                  isPomodoroRunning={pomodoro.isRunning}
+                  onTogglePlay={media.togglePlay}
+                  onClickReminder={() => {
+                    setActiveTab(pomodoro.isRunning ? 'focus' : 'calendar');
+                    setIsPinned(true);
+                  }}
+                />
+              ))}
+            </AnimatePresence>
+          </div>
+
+          {/* Hardware Notch / Floating Capsule */}
+          <motion.div
           ref={capsuleRef}
           role="region"
           aria-label="System Notch"
@@ -430,7 +813,8 @@ export function App() {
           onAnimationComplete={syncHitRects}
           style={{
             ...computed.notchStyle,
-            ...(useAttachedShape ? { border: 'none', boxShadow: 'none' } : {}),
+            ...(useAttachedShape ? { border: 'none' } : {}),
+            ...(isStealthPeek ? { boxShadow: 'none' } : {}),
           }}
           animate={{
             width: targetWidth,
@@ -536,6 +920,57 @@ export function App() {
               </div>
             )}
 
+            {/* CAPSULE TOAST NOTIFICATION (Eyedropper HEX / Wi-Fi / Windows Notification / Adzan) */}
+            {isToastOverlayVisible && activeCapsuleToast && (
+              <div className="flex items-center justify-center gap-2 w-full min-w-0">
+                {activeCapsuleToast.kind === 'color' &&
+                activeCapsuleToast.swatch ? (
+                  <span
+                    className="w-3 h-3 rounded-full border border-white/25 shrink-0"
+                    style={{ backgroundColor: activeCapsuleToast.swatch }}
+                  />
+                ) : activeCapsuleToast.kind === 'wifi' ? (
+                  <motion.span
+                    animate={{ scale: [1, 1.25, 1] }}
+                    transition={{ duration: 0.75, repeat: Infinity }}
+                    className="flex items-center shrink-0"
+                  >
+                    <Wifi strokeWidth={2} className="w-3.5 h-3.5 text-emerald-400" />
+                  </motion.span>
+                ) : (
+                  <Bell
+                    strokeWidth={1.75}
+                    className="w-3.5 h-3.5 shrink-0"
+                    style={{ color: computed.accent }}
+                  />
+                )}
+                {activeCapsuleToast.kind === 'notif' ? (
+                  <div className="min-w-0 flex-1 leading-tight">
+                    <p
+                      className={`text-[10.5px] font-medium truncate ${textPrimary}`}
+                    >
+                      {activeCapsuleToast.text}
+                    </p>
+                    {activeCapsuleToast.subText && (
+                      <p className="text-[9.5px] text-zinc-400 truncate">
+                        {activeCapsuleToast.subText}
+                      </p>
+                    )}
+                  </div>
+                ) : (
+                  <span
+                    className={`text-[11px] font-medium truncate ${
+                      activeCapsuleToast.kind === 'wifi'
+                        ? 'text-emerald-400'
+                        : textPrimary
+                    }`}
+                  >
+                    {activeCapsuleToast.text}
+                  </span>
+                )}
+              </div>
+            )}
+
             {/* VOLUME HUD */}
             {isVolumeHudVisible && (
               <div className="flex items-center justify-between gap-2.5 w-full">
@@ -603,6 +1038,7 @@ export function App() {
                   isSlim={true}
                   isMuted={effectiveMuted}
                   isPlaying={media.status === 'Playing'}
+                  isCelebrating={pomodoro.isCompleted}
                   accentColor={computed.accent}
                   isLightSurface={computed.isLightSurface}
                 />
@@ -615,8 +1051,9 @@ export function App() {
               </>
             )}
 
-            {/* STANDBY (COMPACT: Strictly 2 elements idle, 3 elements playing) */}
+            {/* STANDBY (COMPACT: Avatar + Digital Clock + optional lyrics) */}
             {!isExpanded &&
+              !isToastOverlayVisible &&
               !isVolumeHudVisible &&
               !isStealthPeek &&
               !isSlimFocus && (
@@ -630,11 +1067,12 @@ export function App() {
                     isSlim={false}
                     isMuted={effectiveMuted}
                     isPlaying={media.status === 'Playing'}
+                    isCelebrating={pomodoro.isCompleted}
                     accentColor={computed.accent}
                     isLightSurface={computed.isLightSurface}
                   />
 
-                  {isStandbyPlaying && (
+                  {showStandbyLyricsStrip && (
                     <div
                       className="flex-1 min-w-0 overflow-hidden px-1"
                       style={{
@@ -690,7 +1128,7 @@ export function App() {
                     </div>
                   )}
 
-                  {isStandbyPlaying ? (
+                  {isStandbyPlaying && !hasAudioSatellite ? (
                     <div
                       className="flex items-end gap-[2px] h-3 shrink-0"
                       aria-hidden="true"
@@ -701,9 +1139,10 @@ export function App() {
                           className="w-[2px] rounded-full"
                           style={{
                             backgroundColor: computed.accent,
-                            boxShadow: !effectiveMuted
-                              ? `0 0 6px ${computed.accent}66`
-                              : 'none',
+                            boxShadow:
+                              computed.glowMode && !effectiveMuted
+                                ? `0 0 7px ${computed.accent}`
+                                : 'none',
                           }}
                           animate={
                             !effectiveMuted
@@ -748,6 +1187,7 @@ export function App() {
                       isSlim={false}
                       isMuted={effectiveMuted}
                       isPlaying={media.status === 'Playing'}
+                      isCelebrating={pomodoro.isCompleted}
                       accentColor={computed.accent}
                       isLightSurface={computed.isLightSurface}
                     />
@@ -759,12 +1199,41 @@ export function App() {
                         {formatMiniTimer(pomodoro.secondsLeft)}
                       </span>
                     )}
+                    {activeCapsuleToast && (
+                      <span
+                        className={`inline-flex items-center gap-1 text-[9.5px] font-medium ${textPrimary}`}
+                      >
+                        {activeCapsuleToast.swatch && (
+                          <span
+                            className="w-2 h-2 rounded-full border border-white/25"
+                            style={{
+                              backgroundColor: activeCapsuleToast.swatch,
+                            }}
+                          />
+                        )}
+                        {activeCapsuleToast.text}
+                      </span>
+                    )}
                   </div>
 
                   <div
                     className="flex items-center gap-2.5"
                     onClick={(e) => e.stopPropagation()}
                   >
+                    <button
+                      type="button"
+                      onClick={handlePickScreenColor}
+                      aria-label="Screen Eyedropper"
+                      title="Pipet Warna Layar (Copy HEX)"
+                      className={`p-0.5 transition-colors cursor-pointer ${
+                        computed.isLightSurface
+                          ? 'text-slate-500 hover:text-slate-900'
+                          : 'text-white/35 hover:text-white/90'
+                      }`}
+                    >
+                      <Pipette strokeWidth={1.75} className="w-3.5 h-3.5" />
+                    </button>
+
                     <button
                       type="button"
                       onClick={handleToggleFocusMode}
@@ -777,7 +1246,16 @@ export function App() {
                             ? 'text-slate-500 hover:text-slate-900'
                             : 'text-white/35 hover:text-white/90'
                       }`}
-                      style={isFocusMode ? { color: computed.accent } : undefined}
+                      style={
+                        isFocusMode
+                          ? {
+                              color: computed.accent,
+                              filter: computed.glowMode
+                                ? `drop-shadow(0 0 6px ${computed.accent})`
+                                : undefined,
+                            }
+                          : undefined
+                      }
                     >
                       <Moon strokeWidth={1.75} className="w-3.5 h-3.5" />
                     </button>
@@ -794,7 +1272,16 @@ export function App() {
                             ? 'text-slate-500 hover:text-slate-900'
                             : 'text-white/35 hover:text-white/90'
                       }`}
-                      style={isPinned ? { color: computed.accent } : undefined}
+                      style={
+                        isPinned
+                          ? {
+                              color: computed.accent,
+                              filter: computed.glowMode
+                                ? `drop-shadow(0 0 6px ${computed.accent})`
+                                : undefined,
+                            }
+                          : undefined
+                      }
                     >
                       <Pin strokeWidth={1.75} className="w-3.5 h-3.5" />
                     </button>
@@ -812,7 +1299,14 @@ export function App() {
                             : 'text-white/35 hover:text-white/90'
                       }`}
                       style={
-                        isSettingsOpen ? { color: computed.accent } : undefined
+                        isSettingsOpen
+                          ? {
+                              color: computed.accent,
+                              filter: computed.glowMode
+                                ? `drop-shadow(0 0 6px ${computed.accent})`
+                                : undefined,
+                            }
+                          : undefined
                       }
                     >
                       <Settings strokeWidth={1.75} className="w-3.5 h-3.5" />
@@ -835,6 +1329,7 @@ export function App() {
                         <MediaSection
                           accentColor={computed.accent}
                           isLightSurface={computed.isLightSurface}
+                          glowMode={computed.glowMode}
                           title={media.title}
                           artist={media.artist}
                           sourceApp={media.sourceApp}
@@ -842,6 +1337,7 @@ export function App() {
                           status={media.status}
                           position={media.position}
                           duration={media.duration}
+                          albumArt={media.albumArt}
                           volume={sysVolume.level}
                           isMuted={sysVolume.isMuted}
                           showLyrics={showLyrics}
@@ -878,6 +1374,12 @@ export function App() {
                           items={agenda.items}
                           accentColor={computed.accent}
                           isLightSurface={computed.isLightSurface}
+                          prayerEnabled={settings.prayerEnabled}
+                          prayerCity={prayerSchedule.city}
+                          prayerTimings={prayerSchedule.timings}
+                          nextPrayer={prayerSchedule.nextPrayer}
+                          prayerLoading={prayerSchedule.isLoading}
+                          prayerError={prayerSchedule.error}
                           onAddAgenda={agenda.addAgenda}
                           onToggleAgenda={agenda.toggleAgenda}
                           onDeleteAgenda={agenda.deleteAgenda}
@@ -897,11 +1399,13 @@ export function App() {
                         <FocusSection
                           accentColor={computed.accent}
                           isLightSurface={computed.isLightSurface}
+                          glowMode={computed.glowMode}
                           pomodoroMode={pomodoro.mode}
                           customMinutes={pomodoro.customMinutes}
                           totalSeconds={pomodoro.totalSeconds}
                           secondsLeft={pomodoro.secondsLeft}
                           isRunning={pomodoro.isRunning}
+                          isCompleted={pomodoro.isCompleted}
                           onSelectPreset={pomodoro.selectPreset}
                           onToggleRunning={pomodoro.toggleRunning}
                           onResetTimer={pomodoro.resetTimer}
@@ -922,6 +1426,11 @@ export function App() {
                         <SystemSection
                           accentColor={computed.accent}
                           isLightSurface={computed.isLightSurface}
+                          glowMode={computed.glowMode}
+                          stats={sysStats.stats}
+                          cpuHistory={sysStats.cpuHistory}
+                          ramHistory={sysStats.ramHistory}
+                          windowSeconds={sysStats.windowSeconds}
                         />
                       </motion.div>
                     )}
@@ -960,7 +1469,9 @@ export function App() {
                             className="absolute bottom-[1px] w-1 h-1 rounded-full"
                             style={{
                               backgroundColor: computed.accent,
-                              boxShadow: `0 0 6px ${computed.accent}`,
+                              boxShadow: computed.glowMode
+                                ? `0 0 8px ${computed.accent}`
+                                : 'none',
                             }}
                           />
                         )}
@@ -973,6 +1484,41 @@ export function App() {
           </div>
         </motion.div>
 
+          {/* Right Split Satellite Pills */}
+          <div
+            className="absolute left-full flex items-center justify-start gap-[6px] overflow-visible pointer-events-none"
+            style={{ marginLeft: satelliteGapPx, top: satelliteTopPx }}
+          >
+            <AnimatePresence>
+              {rightSatellites.map((satId) => (
+                <SatellitePill
+                  key={satId}
+                  id={satId}
+                  registerRef={registerSatelliteRef}
+                  background={computed.background}
+                  borderColor={computed.borderColor}
+                  accentColor={computed.accent}
+                  isGlass={computed.isGlass}
+                  isLightSurface={computed.isLightSurface}
+                  isFloating={isFloating}
+                  glowMode={computed.glowMode}
+                  isMuted={effectiveMuted}
+                  telemetry={telemetry}
+                  chargingFlash={chargingFlash}
+                  wifiConnectedToast={wifiConnectedToast}
+                  reminderText={reminderPillText}
+                  isPomodoroRunning={pomodoro.isRunning}
+                  onTogglePlay={media.togglePlay}
+                  onClickReminder={() => {
+                    setActiveTab(pomodoro.isRunning ? 'focus' : 'calendar');
+                    setIsPinned(true);
+                  }}
+                />
+              ))}
+            </AnimatePresence>
+          </div>
+        </div>
+
         {/* Settings Dropdown Popover directly under the Notch / Island */}
         <AnimatePresence>
           {isSettingsOpen && (
@@ -983,14 +1529,27 @@ export function App() {
               isGlass={computed.isGlass}
               isLightSurface={computed.isLightSurface}
               panelStyle={computed.panelStyle}
+              appVersion={appVersion}
+              updateInfo={updateInfo}
+              isCheckingUpdate={isCheckingUpdate}
               onSelectPreset={selectPreset}
               onSelectLayoutMode={setLayoutMode}
               onChangeBackgroundColor={setBackgroundColor}
               onChangeAccentColor={setAccentColor}
               onChangeGlassOpacity={setGlassOpacity}
+              onToggleGlowMode={setGlowMode}
+              onChangeStandbyWidth={setStandbyWidth}
+              onChangeMaxSatellites={setMaxSatellites}
+              onToggleSatellite={setSatelliteEnabled}
+              onTogglePrayerEnabled={setPrayerEnabled}
+              onChangePrayerCity={setPrayerCity}
+              onToggleWindowsNotifications={setWindowsNotificationsEnabled}
               onToggleMiniLyricsInIdle={setShowMiniLyricsInIdle}
               onToggleDefaultFocusMode={setDefaultFocusMode}
               onToggleAutoHideOnBrowse={setAutoHideOnBrowse}
+              onToggleAutoCheckUpdates={setAutoCheckUpdates}
+              onCheckForUpdates={handleCheckForUpdates}
+              onOpenDownloadPage={handleOpenDownloadPage}
               onResetTheme={handleResetSettings}
               onClose={() => {
                 isColorPickerOpenRef.current = false;

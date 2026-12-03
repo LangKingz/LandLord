@@ -13,6 +13,7 @@ interface DragonBotAvatarProps {
   isSlim?: boolean;
   isMuted: boolean;
   isPlaying: boolean;
+  isCelebrating?: boolean;
   isVolumeActive?: boolean;
   accentColor: string;
   isLightSurface?: boolean;
@@ -29,6 +30,7 @@ export const DragonBotAvatar: React.FC<DragonBotAvatarProps> = ({
   isSlim = false,
   isMuted,
   isPlaying,
+  isCelebrating = false,
   isVolumeActive = false,
   accentColor,
   isLightSurface = false,
@@ -164,17 +166,17 @@ export const DragonBotAvatar: React.FC<DragonBotAvatarProps> = ({
   }, [isMuted, phase, isPlaying]);
 
   const isActive = isInteracting || isWakingUp;
-  const isSleeping = phase === 'sleep' && !isMuted && !isActive;
-  const isDrowsy = phase === 'drowsy' && !isMuted && !isActive;
-  const isMusicHappy = isPlaying && !isMuted && !isSleeping && !isSlim;
-  const showOvalEyes = !isMuted && !isSleeping && !isMusicHappy;
+  const isSleeping = phase === 'sleep' && !isMuted && !isActive && !isCelebrating;
+  const isDrowsy = phase === 'drowsy' && !isMuted && !isActive && !isCelebrating;
+  const isHappy = (isPlaying || isCelebrating) && !isMuted && !isSleeping && !isSlim;
+  const showOvalEyes = !isMuted && !isSleeping && !isHappy;
 
   const sizeClass = isSlim ? 'w-[30px] h-[14px]' : 'w-[42px] h-[20px]';
 
   const bandStroke = isLightSurface
     ? 'rgba(15, 23, 42, 0.35)'
     : 'rgba(255, 255, 255, 0.22)';
-  const earpadFill = isMusicHappy
+  const earpadFill = isHappy
     ? accentColor
     : isLightSurface
       ? '#334155'
@@ -187,19 +189,19 @@ export const DragonBotAvatar: React.FC<DragonBotAvatarProps> = ({
         scale: isWakingUp ? 1.12 : isActive ? 1.04 : 1,
         y: isWakingUp
           ? [0, -2, 0]
-          : isMusicHappy
+          : isHappy
             ? [0, -1.2, 0, -0.7, 0]
             : 0,
-        rotate: isMusicHappy ? [-1.3, 1.3, -1.3] : 0,
+        rotate: isHappy ? [-1.3, 1.3, -1.3] : 0,
       }}
       transition={{
         scale: { type: 'spring', stiffness: 400, damping: 24 },
         y: isWakingUp
           ? { duration: 0.3, ease: 'easeOut' }
-          : isMusicHappy
+          : isHappy
             ? { duration: 1.05, repeat: Infinity, ease: 'easeInOut' }
             : { duration: 0.2 },
-        rotate: isMusicHappy
+        rotate: isHappy
           ? { duration: 2.1, repeat: Infinity, ease: 'easeInOut' }
           : { duration: 0.2 },
       }}
@@ -245,7 +247,7 @@ export const DragonBotAvatar: React.FC<DragonBotAvatarProps> = ({
           rx={2.2}
           animate={{
             fill: earpadFill,
-            opacity: isMuted ? 0.45 : isMusicHappy ? 0.85 : 0.9,
+            opacity: isMuted ? 0.45 : isHappy ? 0.85 : 0.9,
           }}
           transition={{ duration: 0.25 }}
         />
@@ -257,7 +259,7 @@ export const DragonBotAvatar: React.FC<DragonBotAvatarProps> = ({
           rx={2.2}
           animate={{
             fill: earpadFill,
-            opacity: isMuted ? 0.45 : isMusicHappy ? 0.85 : 0.9,
+            opacity: isMuted ? 0.45 : isHappy ? 0.85 : 0.9,
           }}
           transition={{ duration: 0.25 }}
         />
@@ -325,8 +327,8 @@ export const DragonBotAvatar: React.FC<DragonBotAvatarProps> = ({
               filter="url(#dragonbot-casual-eye-glow)"
               initial={false}
               animate={{
-                opacity: isMusicHappy ? 1 : 0,
-                scale: isMusicHappy ? 1 : 0.75,
+                opacity: isHappy ? 1 : 0,
+                scale: isHappy ? 1 : 0.75,
               }}
               style={{
                 transformBox: 'fill-box',

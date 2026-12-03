@@ -9,6 +9,7 @@ const INITIAL_MEDIA_STATE: WindowsMediaState = {
   position: 0,
   duration: 0,
   sourceApp: '',
+  albumArt: '',
   updatedAt: 0,
 };
 
@@ -101,6 +102,7 @@ export function useWindowsMedia() {
     position: currentTime,
     duration: media.duration,
     sourceApp: media.sourceApp,
+    albumArt: media.albumArt ?? '',
     togglePlay,
     nextTrack,
     prevTrack,
