@@ -1,4 +1,9 @@
-import { contextBridge, ipcRenderer, IpcRendererEvent } from 'electron';
+import {
+  contextBridge,
+  ipcRenderer,
+  IpcRendererEvent,
+  webUtils,
+} from 'electron';
 
 export interface HitRect {
   left: number;
@@ -96,6 +101,28 @@ export interface AppUpdateInfo {
   downloadUrl: string;
   message: string;
   checkedAt: number;
+}
+
+export interface BrightnessState {
+  supported: boolean;
+  level: number;
+}
+
+export interface ClipboardHistoryItem {
+  id: string;
+  text: string;
+  preview: string;
+  isLink: boolean;
+  timestamp: number;
+}
+
+export interface ShelfFileItem {
+  path: string;
+  name: string;
+  size: number;
+  isDirectory: boolean;
+  ext: string;
+  iconDataUrl: string;
 }
 
 const mediaAndSystemBridge = {
@@ -261,6 +288,73 @@ const dragonlandApi = {
 
   copyToClipboard: (text: string): Promise<boolean> => {
     return ipcRenderer.invoke('clipboard:write-text', text);
+  },
+
+  getClipboardHistory: (): Promise<ClipboardHistoryItem[]> => {
+    return ipcRenderer.invoke('clipboard:get-history');
+  },
+
+  onClipboardUpdated: (
+    callback: (items: ClipboardHistoryItem[]) => void
+  ): (() => void) => {
+    const listener = (
+      _event: IpcRendererEvent,
+      items: ClipboardHistoryItem[]
+    ) => {
+      callback(items);
+    };
+    ipcRenderer.on('clipboard:updated', listener);
+    return () => {
+      ipcRenderer.removeListener('clipboard:updated', listener);
+    };
+  },
+
+  clearClipboardHistory: (): Promise<boolean> => {
+    return ipcRenderer.invoke('clipboard:clear');
+  },
+
+  getBrightnessState: (): Promise<BrightnessState> => {
+    return ipcRenderer.invoke('system:get-brightness');
+  },
+
+  setBrightnessLevel: (level: number): Promise<BrightnessState> => {
+    return ipcRenderer.invoke('system:set-brightness', level);
+  },
+
+  triggerSnippingTool: (): Promise<boolean> => {
+    return ipcRenderer.invoke('system:snip');
+  },
+
+  openBluetoothSettings: (): Promise<boolean> => {
+    return ipcRenderer.invoke('system:open-bluetooth');
+  },
+
+  getPathForFile: (file: File): string => {
+    try {
+      return webUtils.getPathForFile(file);
+    } catch {
+      return '';
+    }
+  },
+
+  inspectDroppedFiles: (paths: string[]): Promise<ShelfFileItem[]> => {
+    return ipcRenderer.invoke('shelf:inspect-files', paths);
+  },
+
+  pickShelfFiles: (): Promise<ShelfFileItem[]> => {
+    return ipcRenderer.invoke('shelf:pick-files');
+  },
+
+  startFileDrag: (filePath: string): void => {
+    ipcRenderer.send('shelf:start-drag', filePath);
+  },
+
+  pickAdzanAudioFile: (): Promise<{ path: string; name: string } | null> => {
+    return ipcRenderer.invoke('adzan:pick-audio-file');
+  },
+
+  readAudioFileDataUrl: (filePath: string): Promise<string | null> => {
+    return ipcRenderer.invoke('adzan:read-audio-data', filePath);
   },
 
   ...mediaAndSystemBridge,

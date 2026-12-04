@@ -2,6 +2,7 @@ import React, {
   CSSProperties,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -9,15 +10,19 @@ import { AnimatePresence, motion } from 'framer-motion';
 import {
   Bell,
   CalendarDays,
+  ClipboardList,
   Cpu,
+  FolderOpen,
   Moon,
   MoonStar,
   Music,
   Pin,
-  Pipette,
   Settings,
+  SlidersHorizontal,
   Square,
+  StickyNote,
   Timer,
+  Upload,
   Volume,
   Volume1,
   Volume2,
@@ -25,11 +30,15 @@ import {
   Wifi,
 } from 'lucide-react';
 import { CalendarSection } from './components/CalendarSection';
+import { ClipboardSection } from './components/ClipboardSection';
+import { ControlsSection } from './components/ControlsSection';
 import { DragonBotAvatar } from './components/DragonBotAvatar';
 import { FocusSection } from './components/FocusSection';
 import { MediaSection } from './components/MediaSection';
+import { NotesSection } from './components/NotesSection';
 import { PrayerSection } from './components/PrayerSection';
 import { SatellitePill } from './components/SatellitePills';
+import { ShelfSection } from './components/ShelfSection';
 import { SystemSection } from './components/SystemSection';
 import {
   AudioWaveformBars,
@@ -48,9 +57,11 @@ import { useThemeSettings } from './hooks/useThemeSettings';
 import { useWindowContext } from './hooks/useWindowContext';
 import { useWindowsMedia } from './hooks/useWindowsMedia';
 import {
+  ClipboardHistoryItem,
   HitRect,
   SatelliteId,
   SectionTabId,
+  ShelfFileItem,
   TodoItem,
   WindowsNotificationPayload,
 } from './types/dragonland';
@@ -80,11 +91,15 @@ const SECTION_TABS: Array<{
     style?: CSSProperties;
   }>;
 }> = [
-  { id: 'media', label: 'Media', Icon: Music },
+  { id: 'media', label: 'Media & Lyrics', Icon: Music },
+  { id: 'shelf', label: 'File Shelf', Icon: FolderOpen },
+  { id: 'clipboard', label: 'Clipboard', Icon: ClipboardList },
   { id: 'calendar', label: 'Kalender', Icon: CalendarDays },
   { id: 'prayer', label: 'Sholat', Icon: MoonStar },
-  { id: 'focus', label: 'Pomodoro', Icon: Timer },
-  { id: 'system', label: 'System', Icon: Cpu },
+  { id: 'focus', label: 'Pomodoro & To-Do', Icon: Timer },
+  { id: 'notes', label: 'Scratchpad', Icon: StickyNote },
+  { id: 'controls', label: 'Quick Controls', Icon: SlidersHorizontal },
+  { id: 'system', label: 'CPU & RAM', Icon: Cpu },
 ];
 
 const CAPSULE_SPRING = {
@@ -153,6 +168,11 @@ export function App() {
   const [activeTab, setActiveTab] = useState<SectionTabId>('media');
   const [showLyrics, setShowLyrics] = useState(false);
   const [isAdzanPlaying, setIsAdzanPlaying] = useState(false);
+  const [clipboardItems, setClipboardItems] = useState<ClipboardHistoryItem[]>([]);
+  const [shelfFiles, setShelfFiles] = useState<ShelfFileItem[]>([]);
+  const [isExternalFileDragging, setIsExternalFileDragging] = useState(false);
+  const [hoveredDockId, setHoveredDockId] = useState<string | null>(null);
+  const dragDepthRef = useRef(0);
   const [mediaAuroraColors, setMediaAuroraColors] = useState<{
     primary: string;
     secondary: string;
@@ -198,7 +218,7 @@ export function App() {
 
   isPinnedRef.current = isPinned;
 
-  const isExpanded = isHovered || isPinned;
+  const isExpanded = isHovered || isPinned || isExternalFileDragging;
   const isFloating = computed.isFloating;
   const effectiveMuted = sysVolume.isMuted || sysVolume.level === 0;
   const clockLabel = formatDigitalClock(now);
@@ -416,6 +436,8 @@ export function App() {
     isFocusMode,
     isPinned,
     activeTab,
+    isExternalFileDragging,
+    settings.modules,
     showLyrics,
     isStandbyPlaying,
     showSatellites,
@@ -515,13 +537,20 @@ export function App() {
     [syncHitRects]
   );
 
-  // Sync real-time Adzan playback & Tray Focus Mode shortcut
+  // Sync real-time Adzan playback, Clipboard history & Tray Focus Mode shortcut
   useEffect(() => {
     setIsAdzanPlaying(adzanPlayer.isPlaying());
     const unsubAudio = adzanPlayer.subscribe(() => {
       setIsAdzanPlaying(adzanPlayer.isPlaying());
     });
-    const unsubTrayFocus = window.dragonland?.onToggleFocusRequested(() => {
+    const api = window.dragonland;
+    void api?.getClipboardHistory().then((list) => {
+      if (Array.isArray(list)) setClipboardItems(list);
+    });
+    const unsubClip = api?.onClipboardUpdated((list) => {
+      setClipboardItems(list);
+    });
+    const unsubTrayFocus = api?.onToggleFocusRequested(() => {
       setIsFocusMode((prev) => {
         const next = !prev;
         if (next) {
@@ -534,30 +563,54 @@ export function App() {
 
     return () => {
       unsubAudio();
+      unsubClip?.();
       unsubTrayFocus?.();
       adzanPlayer.stop();
     };
   }, []);
 
+  const visibleTabs = useMemo(
+    () => SECTION_TABS.filter((tab) => settings.modules[tab.id]),
+    [settings.modules]
+  );
+
   useEffect(() => {
-    if (!settings.prayerEnabled && activeTab === 'prayer') {
-      setActiveTab('media');
+    if (visibleTabs.length > 0 && !visibleTabs.some((t) => t.id === activeTab)) {
+      setActiveTab(visibleTabs[0].id);
     }
     if (!settings.prayerEnabled) {
       adzanPlayer.stop();
     }
-  }, [settings.prayerEnabled, activeTab]);
+  }, [settings.prayerEnabled, activeTab, visibleTabs]);
+
+  const adzanAudioConfigRef = useRef({
+    volume: settings.adzanVolume,
+    preset: settings.adzanPreset,
+    customPath: settings.adzanCustomPath,
+  });
+  adzanAudioConfigRef.current = {
+    volume: settings.adzanVolume,
+    preset: settings.adzanPreset,
+    customPath: settings.adzanCustomPath,
+  };
+
+  useEffect(() => {
+    adzanPlayer.setVolume(settings.adzanVolume);
+  }, [settings.adzanVolume]);
 
   useEffect(() => {
     if (!settings.prayerEnabled || !prayerSchedule.activeAdzan) return;
     if (settings.adzanAudioEnabled) {
-      adzanPlayer.play(settings.adzanVolume);
+      adzanPlayer.play({
+        volume: adzanAudioConfigRef.current.volume,
+        preset: adzanAudioConfigRef.current.preset,
+        customPath: adzanAudioConfigRef.current.customPath,
+      });
     }
   }, [
     prayerSchedule.activeAdzan,
     settings.prayerEnabled,
     settings.adzanAudioEnabled,
-    settings.adzanVolume,
   ]);
 
   const handleStopAdzan = useCallback(() => {
@@ -655,26 +708,98 @@ export function App() {
     [isHovered, isExpanded, sysVolume]
   );
 
+  const hasExternalFileTransfer = (e: React.DragEvent): boolean => {
+    const types = Array.from(e.dataTransfer?.types ?? []);
+    return types.includes('Files');
+  };
+
+  const mergeShelfItems = useCallback((incoming: ShelfFileItem[]) => {
+    if (!incoming || incoming.length === 0) return;
+    setShelfFiles((prev) => {
+      const existing = new Set(prev.map((i) => i.path));
+      const additions = incoming.filter((i) => !existing.has(i.path));
+      if (additions.length === 0) return prev;
+      return [...additions, ...prev].slice(0, 24);
+    });
+  }, []);
+
+  const handleCapsuleDragEnter = (e: React.DragEvent) => {
+    if (!settings.modules.shelf || !hasExternalFileTransfer(e)) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsExternalFileDragging(true);
+    isDraggingRef.current = true;
+    syncHitRects();
+  };
+
+  const handleCapsuleDragOver = (e: React.DragEvent) => {
+    if (!settings.modules.shelf || !hasExternalFileTransfer(e)) return;
+    e.preventDefault();
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = 'copy';
+    }
+    if (!isExternalFileDragging) {
+      setIsExternalFileDragging(true);
+      isDraggingRef.current = true;
+    }
+  };
+
+  const handleCapsuleDragLeave = (e: React.DragEvent) => {
+    if (!settings.modules.shelf || !isExternalFileDragging) return;
+    if (
+      e.relatedTarget instanceof Node &&
+      capsuleRef.current?.contains(e.relatedTarget)
+    ) {
+      return;
+    }
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsExternalFileDragging(false);
+      isDraggingRef.current = false;
+      syncHitRects();
+    }
+  };
+
+  const handleCapsuleDrop = async (e: React.DragEvent) => {
+    if (!settings.modules.shelf || !hasExternalFileTransfer(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = 0;
+    setIsExternalFileDragging(false);
+    isDraggingRef.current = false;
+
+    const files = Array.from(e.dataTransfer?.files ?? []);
+    const paths = files
+      .map((f) => window.dragonland?.getPathForFile(f) ?? '')
+      .filter((p) => p.length > 0);
+
+    if (paths.length > 0) {
+      const inspected = await window.dragonland?.inspectDroppedFiles(paths);
+      if (inspected && inspected.length > 0) {
+        mergeShelfItems(inspected);
+        setActiveTab('shelf');
+        setIsPinned(true);
+      }
+    }
+    syncHitRects();
+  };
+
   const scale = settings.notchScale;
   const sc = (px: number) => Math.round(px * scale);
   const scaleFs = (px: number) => `${(px * scale).toFixed(1)}px`;
-  const baseExpandedWidth =
-    activeTab === 'media'
-      ? showLyrics
-        ? 492
-        : 340
+  const baseDockFitWidth = Math.max(340, visibleTabs.length * 28 + 132);
+  const baseExpandedWidth = isExternalFileDragging
+    ? 340
+    : activeTab === 'media'
+      ? Math.max(showLyrics ? 492 : 340, baseDockFitWidth)
       : activeTab === 'focus'
-        ? 372
-        : 340;
+        ? Math.max(372, baseDockFitWidth)
+        : baseDockFitWidth;
 
   const isChibiCompanionStandby =
     settings.standbyDisplayMode === 'chibi-companion';
 
-  const visibleTabs = settings.prayerEnabled
-    ? SECTION_TABS
-    : SECTION_TABS.filter((tab) => tab.id !== 'prayer');
-
-  // Sleek 34px hardware Standby proportions & balanced Media / Split Lyrics / Prayer Expanded geometry
+  // Sleek 34px hardware Standby proportions & balanced Expanded geometry
   const targetWidth = isExpanded
     ? sc(baseExpandedWidth)
     : isToastOverlayVisible
@@ -696,17 +821,15 @@ export function App() {
                 : sc(Math.max(168, settings.standbyWidth));
 
   const targetHeight = isExpanded
-    ? activeTab === 'media'
-      ? showLyrics
-        ? sc(220)
-        : sc(204)
-      : activeTab === 'prayer'
-        ? sc(256)
-        : activeTab === 'calendar'
-          ? sc(242)
-          : activeTab === 'focus'
-            ? sc(242)
-            : sc(238)
+    ? isExternalFileDragging
+      ? sc(178)
+      : activeTab === 'media'
+        ? showLyrics
+          ? sc(224)
+          : sc(208)
+        : activeTab === 'prayer'
+          ? sc(260)
+          : sc(244)
     : isToastOverlayVisible
       ? activeCapsuleToast?.kind === 'notif' ||
         activeCapsuleToast?.kind === 'adzan'
@@ -859,6 +982,10 @@ export function App() {
           role="region"
           aria-label="System Notch"
           onWheel={handleNotchWheel}
+          onDragEnter={handleCapsuleDragEnter}
+          onDragOver={handleCapsuleDragOver}
+          onDragLeave={handleCapsuleDragLeave}
+          onDrop={handleCapsuleDrop}
           onAnimationComplete={syncHitRects}
           style={{
             ['--accent-color' as string]: computed.accent,
@@ -1606,31 +1733,168 @@ export function App() {
                         />
                       </motion.div>
                     )}
+
+                    {activeTab === 'clipboard' && settings.modules.clipboard && (
+                      <motion.div
+                        key="tab-clipboard"
+                        initial={{ opacity: 0 }}
+                        animate={{ opacity: 1 }}
+                        exit={{ opacity: 0 }}
+                        transition={{ duration: 0.14 }}
+                        className="w-full"
+                      >
+                        <ClipboardSection
+                          items={clipboardItems}
+                          accentColor={computed.accent}
+                          isLightSurface={computed.isLightSurface}
+                          onCopyItem={(text) => {
+                            void window.dragonland?.copyToClipboard(text);
+                          }}
+                          onClearHistory={() => {
+                            void window.dragonland?.clearClipboardHistory();
+                          }}
+                        />
+                      </motion.div>
+                    )}
+
+                    {activeTab === 'notes' && settings.modules.notes && (
+                      <motion.div
+                        key="tab-notes"
+                        initial={{ opacity: 0 }}
+                        animate={{ opacity: 1 }}
+                        exit={{ opacity: 0 }}
+                        transition={{ duration: 0.14 }}
+                        className="w-full"
+                      >
+                        <NotesSection
+                          accentColor={computed.accent}
+                          isLightSurface={computed.isLightSurface}
+                        />
+                      </motion.div>
+                    )}
+
+                    {activeTab === 'controls' && settings.modules.controls && (
+                      <motion.div
+                        key="tab-controls"
+                        initial={{ opacity: 0 }}
+                        animate={{ opacity: 1 }}
+                        exit={{ opacity: 0 }}
+                        transition={{ duration: 0.14 }}
+                        className="w-full"
+                      >
+                        <ControlsSection
+                          accentColor={computed.accent}
+                          isLightSurface={computed.isLightSurface}
+                          isMuted={effectiveMuted}
+                          volumeLevel={sysVolume.level}
+                          onToggleMute={sysVolume.toggleMute}
+                          onSnippingStart={() => {
+                            setIsPinned(false);
+                            setIsHovered(false);
+                          }}
+                          onPickScreenColor={handlePickScreenColor}
+                        />
+                      </motion.div>
+                    )}
+
+                    {activeTab === 'shelf' && settings.modules.shelf && (
+                      <motion.div
+                        key="tab-shelf"
+                        initial={{ opacity: 0 }}
+                        animate={{ opacity: 1 }}
+                        exit={{ opacity: 0 }}
+                        transition={{ duration: 0.14 }}
+                        className="w-full"
+                      >
+                        <ShelfSection
+                          items={shelfFiles}
+                          accentColor={computed.accent}
+                          isLightSurface={computed.isLightSurface}
+                          onAddItems={mergeShelfItems}
+                          onRemoveItem={(filePath) => {
+                            setShelfFiles((prev) =>
+                              prev.filter((item) => item.path !== filePath)
+                            );
+                          }}
+                          onClearAll={() => setShelfFiles([])}
+                        />
+                      </motion.div>
+                    )}
+
+                    {visibleTabs.length === 0 && (
+                      <motion.div
+                        key="tab-empty"
+                        initial={{ opacity: 0 }}
+                        animate={{ opacity: 1 }}
+                        className="w-full py-6 text-center"
+                      >
+                        <p className={`text-[11px] font-medium ${textPrimary}`}>
+                          Semua modul tab dinonaktifkan
+                        </p>
+                        <p className="text-[9.5px] text-zinc-500 mt-1">
+                          Aktifkan modul di Settings &gt; Modules &amp; Tabs.
+                        </p>
+                      </motion.div>
+                    )}
                     </AnimatePresence>
                   </div>
                 </main>
 
-                {/* Unified Minimalist Bottom Dock (32px * scale, tabs left + thin divider + utility controls right) */}
-                <nav
-                  aria-label="Navigasi & Kontrol"
+                {/* External Drag Drop Zone Overlay */}
+                <AnimatePresence>
+                  {isExternalFileDragging && settings.modules.shelf && (
+                    <motion.div
+                      key="external-file-dropzone"
+                      initial={{ opacity: 0 }}
+                      animate={{ opacity: 1 }}
+                      exit={{ opacity: 0 }}
+                      transition={{ duration: 0.14 }}
+                      className="absolute inset-2 z-40 rounded-2xl border-2 border-dashed flex flex-col items-center justify-center gap-1.5 backdrop-blur-md"
+                      style={{
+                        borderColor: computed.accent,
+                        backgroundColor: computed.isLightSurface
+                          ? 'rgba(248, 250, 252, 0.92)'
+                          : 'rgba(8, 8, 12, 0.9)',
+                      }}
+                    >
+                      <Upload
+                        strokeWidth={1.75}
+                        className="w-6 h-6 animate-bounce"
+                        style={{ color: computed.accent }}
+                      />
+                      <p className={`text-[12px] font-semibold ${textPrimary}`}>
+                        Lepaskan di Quick File Shelf
+                      </p>
+                      <p className="text-[10px] text-zinc-400">
+                        File atau folder akan disimpan sementara di notch
+                      </p>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+
+                {/* Ultra-Clean Centered Floating Glass Dock Pill */}
+                <div
+                  className="shrink-0 relative z-30 flex items-center justify-center overflow-visible"
+                  style={{ paddingBottom: sc(8), paddingLeft: sc(12), paddingRight: sc(12) }}
                   onClick={(e) => e.stopPropagation()}
-                  className={`shrink-0 border-t flex items-center justify-between ${
-                    computed.isLightSurface
-                      ? 'border-slate-900/10'
-                      : 'border-white/10'
-                  }`}
-                  style={{
-                    height: sc(32),
-                    paddingLeft: sc(16),
-                    paddingRight: sc(16),
-                  }}
                 >
-                  <div
-                    className="flex items-center h-full"
-                    style={{ gap: sc(14) }}
+                  <nav
+                    aria-label="Navigasi & Kontrol"
+                    className={`flex items-center rounded-full backdrop-blur-md border overflow-visible ${
+                      computed.isLightSurface
+                        ? 'bg-slate-900/[0.06] border-slate-900/12 shadow-[0_6px_18px_rgba(15,23,42,0.12)]'
+                        : 'bg-white/[0.055] border-white/[0.09] shadow-[0_6px_20px_rgba(0,0,0,0.45)]'
+                    }`}
+                    style={{
+                      height: sc(30),
+                      paddingLeft: sc(6),
+                      paddingRight: sc(6),
+                      gap: sc(2),
+                    }}
                   >
                     {visibleTabs.map(({ id, label, Icon }) => {
                       const active = activeTab === id;
+                      const hovered = hoveredDockId === id;
                       return (
                         <button
                           key={id}
@@ -1639,144 +1903,154 @@ export function App() {
                             e.stopPropagation();
                             setActiveTab(id);
                           }}
-                          title={label}
+                          onMouseEnter={() => setHoveredDockId(id)}
+                          onMouseLeave={() =>
+                            setHoveredDockId((cur) => (cur === id ? null : cur))
+                          }
                           aria-label={label}
-                          className={`relative h-full flex flex-col items-center justify-center transition-colors cursor-pointer ${
+                          className={`relative flex items-center justify-center rounded-full transition-colors cursor-pointer ${
                             active
-                              ? textPrimary
+                              ? computed.isLightSurface
+                                ? 'bg-slate-900/10 text-slate-900'
+                                : 'bg-white/10 text-white'
                               : computed.isLightSurface
-                                ? 'text-slate-400 hover:text-slate-700'
-                                : 'text-white/35 hover:text-white/80'
+                                ? 'text-slate-500 hover:text-slate-900 hover:bg-slate-900/[0.05]'
+                                : 'text-white/45 hover:text-white/90 hover:bg-white/[0.05]'
                           }`}
                           style={{
-                            paddingLeft: sc(6),
-                            paddingRight: sc(6),
+                            width: sc(26),
+                            height: sc(22),
                           }}
                         >
                           <Icon
                             strokeWidth={1.75}
-                            style={{ width: sc(14), height: sc(14) }}
+                            style={{ width: sc(15), height: sc(15) }}
                           />
                           {active && (
                             <span
                               className="absolute rounded-full"
                               style={{
-                                bottom: Math.max(2, sc(2)),
-                                width: Math.max(4, sc(4)),
-                                height: Math.max(4, sc(4)),
+                                bottom: Math.max(1.5, sc(1.5)),
+                                width: Math.max(3.5, sc(3.5)),
+                                height: Math.max(3.5, sc(3.5)),
                                 backgroundColor: computed.accent,
                                 boxShadow: computed.glowMode
-                                  ? `0 0 8px ${computed.accent}`
+                                  ? `0 0 6px ${computed.accent}`
                                   : 'none',
                               }}
                             />
                           )}
+                          <AnimatePresence>
+                            {hovered && (
+                              <motion.span
+                                initial={{ opacity: 0, y: 3, scale: 0.94 }}
+                                animate={{ opacity: 1, y: 0, scale: 1 }}
+                                exit={{ opacity: 0, y: 2, scale: 0.94 }}
+                                transition={{ duration: 0.12 }}
+                                className="pointer-events-none absolute -top-7 left-1/2 -translate-x-1/2 px-2 py-0.5 rounded-full bg-[#0B0B10]/95 border border-white/12 text-[9.5px] font-medium text-white whitespace-nowrap shadow-lg"
+                              >
+                                {label}
+                              </motion.span>
+                            )}
+                          </AnimatePresence>
                         </button>
                       );
                     })}
-                  </div>
 
-                  <div
-                    className={`flex items-center border-l ${
-                      computed.isLightSurface
-                        ? 'border-slate-900/10'
-                        : 'border-white/10'
-                    }`}
-                    style={{ gap: sc(10), paddingLeft: sc(12) }}
-                  >
-                    <button
-                      type="button"
-                      onClick={handlePickScreenColor}
-                      aria-label="Screen Eyedropper"
-                      title="Pipet Warna Layar (Copy HEX)"
-                      className={`p-0.5 transition-colors cursor-pointer ${
-                        computed.isLightSurface
-                          ? 'text-slate-500 hover:text-slate-900'
-                          : 'text-white/35 hover:text-white/90'
-                      }`}
-                    >
-                      <Pipette
-                        strokeWidth={1.75}
-                        style={{ width: sc(14), height: sc(14) }}
+                    {visibleTabs.length > 0 && (
+                      <div
+                        className={`w-[1px] h-3 mx-1 shrink-0 ${
+                          computed.isLightSurface ? 'bg-slate-900/15' : 'bg-white/10'
+                        }`}
                       />
-                    </button>
+                    )}
 
-                    <button
-                      type="button"
-                      onClick={handleToggleFocusMode}
-                      aria-label="Focus Mode"
-                      title={isFocusMode ? 'Keluar Focus Mode' : 'Focus Mode'}
-                      className={`p-0.5 transition-colors cursor-pointer ${
-                        isFocusMode
-                          ? ''
-                          : computed.isLightSurface
-                            ? 'text-slate-500 hover:text-slate-900'
-                            : 'text-white/35 hover:text-white/90'
-                      }`}
-                      style={
-                        isFocusMode
-                          ? {
-                              color: computed.accent,
-                              filter: computed.glowMode
-                                ? `drop-shadow(0 0 6px ${computed.accent})`
-                                : undefined,
-                            }
-                          : undefined
-                      }
-                    >
-                      <Moon
-                        strokeWidth={1.75}
-                        style={{ width: sc(14), height: sc(14) }}
-                      />
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={handleTogglePin}
-                      aria-label="Pin"
-                      title={isPinned ? 'Lepas Pin' : 'Pin terbuka'}
-                      className={`p-0.5 transition-colors cursor-pointer ${
-                        isPinned
-                          ? ''
-                          : computed.isLightSurface
-                            ? 'text-slate-500 hover:text-slate-900'
-                            : 'text-white/35 hover:text-white/90'
-                      }`}
-                      style={
-                        isPinned
-                          ? {
-                              color: computed.accent,
-                              filter: computed.glowMode
-                                ? `drop-shadow(0 0 6px ${computed.accent})`
-                                : undefined,
-                            }
-                          : undefined
-                      }
-                    >
-                      <Pin
-                        strokeWidth={1.75}
-                        style={{ width: sc(14), height: sc(14) }}
-                      />
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={handleOpenSettings}
-                      aria-label="Settings"
-                      title="Buka Jendela Settings"
-                      className={`p-0.5 transition-colors cursor-pointer ${
-                        computed.isLightSurface
-                          ? 'text-slate-500 hover:text-slate-900'
-                          : 'text-white/35 hover:text-white/90'
-                      }`}
-                    >
-                      <Settings
-                        strokeWidth={1.75}
-                        style={{ width: sc(14), height: sc(14) }}
-                      />
-                    </button>
-                  </div>
-                </nav>
+                    {(
+                      [
+                        {
+                          id: 'util-pin',
+                          label: isPinned ? 'Lepas Pin' : 'Pin',
+                          aria: 'Pin',
+                          active: isPinned,
+                          Icon: Pin,
+                          onClick: handleTogglePin,
+                        },
+                        {
+                          id: 'util-focus',
+                          label: isFocusMode ? 'Keluar Focus' : 'Focus Mode',
+                          aria: 'Focus Mode',
+                          active: isFocusMode,
+                          Icon: Moon,
+                          onClick: handleToggleFocusMode,
+                        },
+                        {
+                          id: 'util-settings',
+                          label: 'Open Settings',
+                          aria: 'Settings',
+                          active: false,
+                          Icon: Settings,
+                          onClick: handleOpenSettings,
+                        },
+                      ] as const
+                    ).map((util) => {
+                      const UtilIcon = util.Icon;
+                      const hovered = hoveredDockId === util.id;
+                      return (
+                        <button
+                          key={util.id}
+                          type="button"
+                          onClick={util.onClick}
+                          onMouseEnter={() => setHoveredDockId(util.id)}
+                          onMouseLeave={() =>
+                            setHoveredDockId((cur) =>
+                              cur === util.id ? null : cur
+                            )
+                          }
+                          aria-label={util.aria}
+                          className={`relative flex items-center justify-center rounded-full transition-colors cursor-pointer ${
+                            util.active
+                              ? computed.isLightSurface
+                                ? 'bg-slate-900/10'
+                                : 'bg-white/10'
+                              : computed.isLightSurface
+                                ? 'text-slate-500 hover:text-slate-900 hover:bg-slate-900/[0.05]'
+                                : 'text-white/45 hover:text-white/90 hover:bg-white/[0.05]'
+                          }`}
+                          style={{
+                            width: sc(24),
+                            height: sc(22),
+                            ...(util.active
+                              ? {
+                                  color: computed.accent,
+                                  filter: computed.glowMode
+                                    ? `drop-shadow(0 0 6px ${computed.accent})`
+                                    : undefined,
+                                }
+                              : {}),
+                          }}
+                        >
+                          <UtilIcon
+                            strokeWidth={1.75}
+                            style={{ width: sc(15), height: sc(15) }}
+                          />
+                          <AnimatePresence>
+                            {hovered && (
+                              <motion.span
+                                initial={{ opacity: 0, y: 3, scale: 0.94 }}
+                                animate={{ opacity: 1, y: 0, scale: 1 }}
+                                exit={{ opacity: 0, y: 2, scale: 0.94 }}
+                                transition={{ duration: 0.12 }}
+                                className="pointer-events-none absolute -top-7 left-1/2 -translate-x-1/2 px-2 py-0.5 rounded-full bg-[#0B0B10]/95 border border-white/12 text-[9.5px] font-medium text-white whitespace-nowrap shadow-lg"
+                              >
+                                {util.label}
+                              </motion.span>
+                            )}
+                          </AnimatePresence>
+                        </button>
+                      );
+                    })}
+                  </nav>
+                </div>
               </>
             )}
           </div>

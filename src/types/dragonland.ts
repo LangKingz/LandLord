@@ -112,6 +112,28 @@ export interface ElectronMediaAPI {
   ) => () => void;
 }
 
+export interface BrightnessState {
+  supported: boolean;
+  level: number;
+}
+
+export interface ClipboardHistoryItem {
+  id: string;
+  text: string;
+  preview: string;
+  isLink: boolean;
+  timestamp: number;
+}
+
+export interface ShelfFileItem {
+  path: string;
+  name: string;
+  size: number;
+  isDirectory: boolean;
+  ext: string;
+  iconDataUrl: string;
+}
+
 export interface DragonlandBridge extends ElectronMediaAPI {
   updateHitRects: (payload: InteractiveRegionsPayload) => void;
   onUiHoverChanged: (callback: (isHovering: boolean) => void) => () => void;
@@ -134,6 +156,21 @@ export interface DragonlandBridge extends ElectronMediaAPI {
     callback: (notif: WindowsNotificationPayload) => void
   ) => () => void;
   copyToClipboard: (text: string) => Promise<boolean>;
+  getClipboardHistory: () => Promise<ClipboardHistoryItem[]>;
+  onClipboardUpdated: (
+    callback: (items: ClipboardHistoryItem[]) => void
+  ) => () => void;
+  clearClipboardHistory: () => Promise<boolean>;
+  getBrightnessState: () => Promise<BrightnessState>;
+  setBrightnessLevel: (level: number) => Promise<BrightnessState>;
+  triggerSnippingTool: () => Promise<boolean>;
+  openBluetoothSettings: () => Promise<boolean>;
+  getPathForFile: (file: File) => string;
+  inspectDroppedFiles: (paths: string[]) => Promise<ShelfFileItem[]>;
+  pickShelfFiles: () => Promise<ShelfFileItem[]>;
+  startFileDrag: (filePath: string) => void;
+  pickAdzanAudioFile: () => Promise<{ path: string; name: string } | null>;
+  readAudioFileDataUrl: (filePath: string) => Promise<string | null>;
   getAppVersion: () => Promise<string>;
   checkForUpdates: () => Promise<AppUpdateInfo>;
   openExternal: (url: string) => Promise<boolean>;
@@ -155,7 +192,7 @@ export interface EyeDropperResult {
 }
 
 export interface EyeDropperConstructor {
-  new (): {
+  new(): {
     open: (options?: { signal?: AbortSignal }) => Promise<EyeDropperResult>;
   };
 }
@@ -176,7 +213,32 @@ export type ThemePresetId =
 
 export type LayoutMode = 'attached' | 'floating';
 
-export type SectionTabId = 'media' | 'calendar' | 'prayer' | 'focus' | 'system';
+export type SectionTabId =
+  | 'media'
+  | 'calendar'
+  | 'prayer'
+  | 'focus'
+  | 'system'
+  | 'clipboard'
+  | 'notes'
+  | 'controls'
+  | 'shelf';
+
+export type ModuleId = SectionTabId;
+
+export interface ModulesPreferences {
+  media: boolean;
+  calendar: boolean;
+  prayer: boolean;
+  focus: boolean;
+  system: boolean;
+  clipboard: boolean;
+  notes: boolean;
+  controls: boolean;
+  shelf: boolean;
+}
+
+export type AdzanPresetId = 'mishary' | 'makkah' | 'local' | 'custom';
 
 export type SatelliteId = 'wifi' | 'reminder';
 
@@ -227,6 +289,10 @@ export interface ThemeSettings {
   prayerCity: string;
   adzanAudioEnabled: boolean;
   adzanVolume: number;
+  adzanPreset: AdzanPresetId;
+  adzanCustomPath: string;
+  adzanCustomName: string;
+  modules: ModulesPreferences;
   windowsNotificationsEnabled: boolean;
   showMiniLyricsInIdle: boolean;
   defaultFocusMode: boolean;

@@ -2,6 +2,7 @@ import {
   app,
   BrowserWindow,
   clipboard,
+  dialog,
   ipcMain,
   Menu,
   nativeImage,
@@ -115,6 +116,28 @@ export interface AppUpdateInfo {
   checkedAt: number;
 }
 
+export interface BrightnessState {
+  supported: boolean;
+  level: number;
+}
+
+export interface ClipboardHistoryItem {
+  id: string;
+  text: string;
+  preview: string;
+  isLink: boolean;
+  timestamp: number;
+}
+
+export interface ShelfFileItem {
+  path: string;
+  name: string;
+  size: number;
+  isDirectory: boolean;
+  ext: string;
+  iconDataUrl: string;
+}
+
 const EMPTY_MEDIA_STATE: WindowsMediaState = {
   hasActiveSession: false,
   title: '',
@@ -224,6 +247,8 @@ const POLL_INTERVAL_MS = 40;
 const SYSTEM_STATS_INTERVAL_MS = 1000;
 const PING_INTERVAL_MS = 5000;
 const WLAN_POLL_INTERVAL_MS = 3000;
+const CLIPBOARD_POLL_INTERVAL_MS = 1000;
+const MAX_CLIPBOARD_ITEMS = 8;
 const BRIDGE_GAP_PX = 14;
 const EXIT_HYSTERESIS_PX = 24;
 const SATELLITE_HYSTERESIS_PX = 12;
@@ -237,6 +262,11 @@ let pollTimer: NodeJS.Timeout | null = null;
 let statsTimer: NodeJS.Timeout | null = null;
 let pingTimer: NodeJS.Timeout | null = null;
 let wlanTimer: NodeJS.Timeout | null = null;
+let clipboardTimer: NodeJS.Timeout | null = null;
+
+let clipboardHistory: ClipboardHistoryItem[] = [];
+let lastPolledClipboardText = '';
+let latestBrightnessState: BrightnessState = { supported: false, level: 100 };
 
 let wlanHydrated = false;
 let lastWlanConnected = false;
@@ -724,6 +754,31 @@ function Emit-ForegroundIfChanged([ref]$lastFg) {
     }
 }
 
+function Emit-Brightness {
+    try {
+        $b = Get-WmiObject -Namespace root/WMI -Class WmiMonitorBrightness -ErrorAction Stop | Select-Object -First 1
+        if ($null -ne $b) {
+            [Console]::Out.WriteLine('BRIGHT:1|' + [int]$b.CurrentBrightness)
+            [Console]::Out.Flush()
+            return
+        }
+    } catch {}
+    [Console]::Out.WriteLine('BRIGHT:0|100')
+    [Console]::Out.Flush()
+}
+
+function Set-BrightnessLevel([int]$pct) {
+    try {
+        $clamped = [Math]::Max(0, [Math]::Min(100, $pct))
+        $m = Get-WmiObject -Namespace root/WMI -Class WmiMonitorBrightnessMethods -ErrorAction Stop | Select-Object -First 1
+        if ($null -ne $m) {
+            $m.WmiSetBrightness([uint32]1, [byte]$clamped) | Out-Null
+            return $true
+        }
+    } catch {}
+    return $false
+}
+
 [Windows.Networking.Connectivity.NetworkInformation, Windows.Networking.Connectivity, ContentType = WindowsRuntime] | Out-Null
 
 function Emit-PowerIfChanged([ref]$lastBat) {
@@ -841,6 +896,7 @@ Emit-AudioIfChanged ([ref]$lastVol)
 Emit-ForegroundIfChanged ([ref]$lastFg)
 Emit-PowerIfChanged ([ref]$lastBat)
 Emit-NetworkIfChanged ([ref]$lastNet)
+Emit-Brightness
 Emit-NewNotifications
 
 while ($true) {
@@ -872,6 +928,14 @@ while ($true) {
                         Emit-PowerIfChanged ([ref]$lastBat)
                         Emit-NetworkIfChanged ([ref]$lastNet)
                         Send-Line 'ACK:' ([PSCustomObject]@{ id = $cmdId; ok = $true })
+                    } elseif ($action -eq 'getbright') {
+                        Emit-Brightness
+                        Send-Line 'ACK:' ([PSCustomObject]@{ id = $cmdId; ok = $true })
+                    } elseif ($action -eq 'setbright' -and $parts.Length -ge 3) {
+                        $blvl = [int]$parts[2]
+                        $ok = Set-BrightnessLevel $blvl
+                        Emit-Brightness
+                        Send-Line 'ACK:' ([PSCustomObject]@{ id = $cmdId; ok = $ok })
                     } elseif ($action -eq 'setvol' -and $parts.Length -ge 3) {
                         $lvl = [int]$parts[2]
                         $muteFlag = if ($parts.Length -ge 4) { [int]$parts[3] } else { -1 }
@@ -1191,6 +1255,19 @@ function handleWorkerStdoutLine(rawLine: string) {
       className,
     };
     recomputeWindowContextAndNotify();
+    return;
+  }
+
+  if (line.startsWith('BRIGHT:')) {
+    const parts = line.slice(7).split('|');
+    const supported = parts[0] === '1';
+    const level = Number(parts[1]);
+    latestBrightnessState = {
+      supported,
+      level: Number.isFinite(level)
+        ? Math.max(0, Math.min(100, Math.round(level)))
+        : 100,
+    };
     return;
   }
 
@@ -1804,6 +1881,91 @@ function emitTelemetryUpdate() {
   }
 }
 
+function emitClipboardUpdated() {
+  if (
+    mainWindow &&
+    !mainWindow.isDestroyed() &&
+    !mainWindow.webContents.isLoading()
+  ) {
+    mainWindow.webContents.send('clipboard:updated', clipboardHistory);
+  }
+}
+
+function recordClipboardText(rawText: string) {
+  const trimmed = rawText.trim();
+  if (!trimmed) return;
+
+  lastPolledClipboardText = trimmed;
+  if (clipboardHistory[0]?.text === rawText) return;
+
+  const isLink = /^https?:\/\/\S+$/i.test(trimmed);
+  const preview = trimmed.replace(/\s+/g, ' ').slice(0, 140);
+  const entry: ClipboardHistoryItem = {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    text: rawText,
+    preview,
+    isLink,
+    timestamp: Date.now(),
+  };
+
+  clipboardHistory = [entry, ...clipboardHistory].slice(0, MAX_CLIPBOARD_ITEMS);
+  emitClipboardUpdated();
+}
+
+async function pollClipboardTick() {
+  try {
+    const raw = await Promise.resolve(clipboard.readText());
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    if (!trimmed || trimmed === lastPolledClipboardText) return;
+    recordClipboardText(raw);
+  } catch {
+    // Ignore transient Windows clipboard lock errors
+  }
+}
+
+async function inspectPathsToShelfItems(
+  filePaths: string[]
+): Promise<ShelfFileItem[]> {
+  const seen = new Set<string>();
+  const results: ShelfFileItem[] = [];
+
+  for (const rawPath of filePaths) {
+    const clean = rawPath.trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    if (results.length >= 16) break;
+
+    try {
+      const stat = fs.statSync(clean);
+      const isDirectory = stat.isDirectory();
+      const name = path.basename(clean) || clean;
+      const ext = isDirectory ? 'Folder' : path.extname(name).slice(1).toUpperCase();
+      let iconDataUrl = '';
+      try {
+        const icon = await app.getFileIcon(clean, { size: 'normal' });
+        if (!icon.isEmpty()) {
+          iconDataUrl = icon.toDataURL();
+        }
+      } catch {
+        // Fallback to lucide icon in renderer
+      }
+
+      results.push({
+        path: clean,
+        name,
+        size: isDirectory ? 0 : stat.size,
+        isDirectory,
+        ext,
+        iconDataUrl,
+      });
+    } catch {
+      // Skip inaccessible paths
+    }
+  }
+
+  return results;
+}
+
 function probeSingleTcpEndpoint(
   host: string,
   port: number,
@@ -1947,6 +2109,11 @@ function startPolling() {
 
   pollWlanInterfaces();
   wlanTimer = setInterval(pollWlanInterfaces, WLAN_POLL_INTERVAL_MS);
+
+  void pollClipboardTick();
+  clipboardTimer = setInterval(() => {
+    void pollClipboardTick();
+  }, CLIPBOARD_POLL_INTERVAL_MS);
 }
 
 function stopPolling() {
@@ -1965,6 +2132,10 @@ function stopPolling() {
   if (wlanTimer) {
     clearInterval(wlanTimer);
     wlanTimer = null;
+  }
+  if (clipboardTimer) {
+    clearInterval(clipboardTimer);
+    clipboardTimer = null;
   }
 }
 
@@ -2303,10 +2474,156 @@ function registerIpcHandlers() {
     return latestTelemetry;
   });
 
-  ipcMain.handle('clipboard:write-text', (_event, text: string) => {
+  ipcMain.handle('clipboard:write-text', async (_event, text: string) => {
     if (typeof text !== 'string') return false;
-    clipboard.writeText(text);
+    await Promise.resolve(clipboard.writeText(text));
+    recordClipboardText(text);
     return true;
+  });
+
+  ipcMain.handle('clipboard:get-history', () => {
+    return clipboardHistory;
+  });
+
+  ipcMain.handle('clipboard:clear', async () => {
+    clipboardHistory = [];
+    try {
+      const cur = await Promise.resolve(clipboard.readText());
+      lastPolledClipboardText = typeof cur === 'string' ? cur.trim() : '';
+    } catch {
+      lastPolledClipboardText = '';
+    }
+    emitClipboardUpdated();
+    return true;
+  });
+
+  ipcMain.handle('system:get-brightness', async () => {
+    await sendWorkerCommand('getbright');
+    return latestBrightnessState;
+  });
+
+  ipcMain.handle('system:set-brightness', async (_event, level: number) => {
+    const safe = Number.isFinite(level)
+      ? Math.max(0, Math.min(100, Math.round(level)))
+      : 100;
+    await sendWorkerCommand(`setbright|${safe}`);
+    return latestBrightnessState;
+  });
+
+  ipcMain.handle('system:snip', async () => {
+    try {
+      await shell.openExternal('ms-screenclip:');
+      return true;
+    } catch {
+      try {
+        const proc = spawn('snippingtool.exe', ['/clip'], {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: true,
+        });
+        proc.unref();
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  });
+
+  ipcMain.handle('system:open-bluetooth', async () => {
+    try {
+      await shell.openExternal('ms-settings:bluetooth');
+      return true;
+    } catch {
+      return false;
+    }
+  });
+
+  ipcMain.handle('shelf:inspect-files', async (_event, paths: unknown) => {
+    if (!Array.isArray(paths)) return [];
+    const safePaths = paths.filter((p): p is string => typeof p === 'string');
+    return inspectPathsToShelfItems(safePaths);
+  });
+
+  ipcMain.handle('shelf:pick-files', async () => {
+    const targetWin =
+      mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    const result = targetWin
+      ? await dialog.showOpenDialog(targetWin, {
+          title: 'Pilih File untuk Quick File Shelf',
+          properties: ['openFile', 'multiSelections'],
+        })
+      : await dialog.showOpenDialog({
+          title: 'Pilih File untuk Quick File Shelf',
+          properties: ['openFile', 'multiSelections'],
+        });
+    if (result.canceled || result.filePaths.length === 0) return [];
+    return inspectPathsToShelfItems(result.filePaths);
+  });
+
+  ipcMain.on('shelf:start-drag', (event, filePath: string) => {
+    if (typeof filePath !== 'string' || !filePath.trim()) return;
+    if (!fs.existsSync(filePath)) return;
+    void (async () => {
+      let icon = getTrayIconImage();
+      try {
+        const osIcon = await app.getFileIcon(filePath, { size: 'normal' });
+        if (!osIcon.isEmpty()) {
+          icon = osIcon;
+        }
+      } catch {
+        // Fallback to Landlord tray icon
+      }
+      if (!event.sender.isDestroyed()) {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.setIgnoreMouseEvents(true, { forward: true });
+          lastIgnoreMouseEvents = true;
+        }
+        event.sender.startDrag({ file: filePath, icon });
+      }
+    })();
+  });
+
+  ipcMain.handle('adzan:pick-audio-file', async () => {
+    const parentWin =
+      settingsWindow && !settingsWindow.isDestroyed()
+        ? settingsWindow
+        : mainWindow && !mainWindow.isDestroyed()
+          ? mainWindow
+          : undefined;
+    const opts: Electron.OpenDialogOptions = {
+      title: 'Pilih File Audio Adzan (.mp3)',
+      filters: [
+        { name: 'Audio Files', extensions: ['mp3', 'wav', 'ogg', 'm4a'] },
+      ],
+      properties: ['openFile'],
+    };
+    const result = parentWin
+      ? await dialog.showOpenDialog(parentWin, opts)
+      : await dialog.showOpenDialog(opts);
+    if (result.canceled || result.filePaths.length === 0) return null;
+    const chosen = result.filePaths[0];
+    return { path: chosen, name: path.basename(chosen) };
+  });
+
+  ipcMain.handle('adzan:read-audio-data', (_event, filePath: string) => {
+    if (typeof filePath !== 'string' || !filePath.trim()) return null;
+    try {
+      const stat = fs.statSync(filePath);
+      if (!stat.isFile() || stat.size > 25 * 1024 * 1024) return null;
+      const ext = path.extname(filePath).toLowerCase();
+      const mime =
+        ext === '.wav'
+          ? 'audio/wav'
+          : ext === '.ogg'
+            ? 'audio/ogg'
+            : ext === '.m4a'
+              ? 'audio/mp4'
+              : 'audio/mpeg';
+      const data = fs.readFileSync(filePath);
+      return `data:${mime};base64,${data.toString('base64')}`;
+    } catch {
+      return null;
+    }
   });
 
   ipcMain.handle('app:get-version', () => {

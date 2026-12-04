@@ -1,10 +1,13 @@
 import { CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AdzanPresetId,
   AutoHideMode,
   AutoHidePresetAppId,
   DualToneGlowId,
   LayoutMode,
   MascotEyeColorMode,
+  ModuleId,
+  ModulesPreferences,
   SatelliteId,
   StandbyDisplayMode,
   ThemePresetId,
@@ -58,6 +61,20 @@ export const DEFAULT_THEME_SETTINGS: ThemeSettings = {
   prayerCity: 'Pontianak',
   adzanAudioEnabled: true,
   adzanVolume: 0.7,
+  adzanPreset: 'mishary',
+  adzanCustomPath: '',
+  adzanCustomName: '',
+  modules: {
+    media: true,
+    calendar: true,
+    prayer: false,
+    focus: true,
+    system: true,
+    clipboard: true,
+    notes: false,
+    controls: false,
+    shelf: true,
+  },
   windowsNotificationsEnabled: true,
   showMiniLyricsInIdle: false,
   defaultFocusMode: false,
@@ -240,6 +257,59 @@ function sanitizeThemeSettings(
     }
   }
 
+  const rawPrayerFlag =
+    typeof parsed.modules?.prayer === 'boolean'
+      ? parsed.modules.prayer
+      : Boolean(parsed.prayerEnabled);
+
+  const modules: ModulesPreferences = {
+    media:
+      typeof parsed.modules?.media === 'boolean'
+        ? parsed.modules.media
+        : DEFAULT_THEME_SETTINGS.modules.media,
+    calendar:
+      typeof parsed.modules?.calendar === 'boolean'
+        ? parsed.modules.calendar
+        : DEFAULT_THEME_SETTINGS.modules.calendar,
+    prayer: rawPrayerFlag,
+    focus:
+      typeof parsed.modules?.focus === 'boolean'
+        ? parsed.modules.focus
+        : DEFAULT_THEME_SETTINGS.modules.focus,
+    system:
+      typeof parsed.modules?.system === 'boolean'
+        ? parsed.modules.system
+        : DEFAULT_THEME_SETTINGS.modules.system,
+    clipboard:
+      typeof parsed.modules?.clipboard === 'boolean'
+        ? parsed.modules.clipboard
+        : DEFAULT_THEME_SETTINGS.modules.clipboard,
+    notes:
+      typeof parsed.modules?.notes === 'boolean'
+        ? parsed.modules.notes
+        : DEFAULT_THEME_SETTINGS.modules.notes,
+    controls:
+      typeof parsed.modules?.controls === 'boolean'
+        ? parsed.modules.controls
+        : DEFAULT_THEME_SETTINGS.modules.controls,
+    shelf:
+      typeof parsed.modules?.shelf === 'boolean'
+        ? parsed.modules.shelf
+        : DEFAULT_THEME_SETTINGS.modules.shelf,
+  };
+
+  const validAdzanPresets: AdzanPresetId[] = [
+    'mishary',
+    'makkah',
+    'local',
+    'custom',
+  ];
+  const adzanPreset: AdzanPresetId = validAdzanPresets.includes(
+    parsed.adzanPreset as AdzanPresetId
+  )
+    ? (parsed.adzanPreset as AdzanPresetId)
+    : DEFAULT_THEME_SETTINGS.adzanPreset;
+
   return {
     preset,
     layoutMode,
@@ -304,7 +374,7 @@ function sanitizeThemeSettings(
           ? parsed.satellites.reminder
           : DEFAULT_THEME_SETTINGS.satellites.reminder,
     },
-    prayerEnabled: Boolean(parsed.prayerEnabled),
+    prayerEnabled: rawPrayerFlag,
     prayerCity:
       typeof parsed.prayerCity === 'string' && parsed.prayerCity.trim()
         ? parsed.prayerCity.trim()
@@ -317,6 +387,16 @@ function sanitizeThemeSettings(
       typeof parsed.adzanVolume === 'number' && Number.isFinite(parsed.adzanVolume)
         ? Math.round(Math.max(0.1, Math.min(1, parsed.adzanVolume)) * 100) / 100
         : DEFAULT_THEME_SETTINGS.adzanVolume,
+    adzanPreset,
+    adzanCustomPath:
+      typeof parsed.adzanCustomPath === 'string'
+        ? parsed.adzanCustomPath
+        : '',
+    adzanCustomName:
+      typeof parsed.adzanCustomName === 'string'
+        ? parsed.adzanCustomName
+        : '',
+    modules,
     windowsNotificationsEnabled:
       typeof parsed.windowsNotificationsEnabled === 'boolean'
         ? parsed.windowsNotificationsEnabled
@@ -579,6 +659,37 @@ export function useThemeSettings() {
     setSettings((prev) => ({
       ...prev,
       prayerEnabled,
+      modules: {
+        ...prev.modules,
+        prayer: prayerEnabled,
+      },
+    }));
+  }, []);
+
+  const setModuleEnabled = useCallback((id: ModuleId, enabled: boolean) => {
+    setSettings((prev) => ({
+      ...prev,
+      ...(id === 'prayer' ? { prayerEnabled: enabled } : {}),
+      modules: {
+        ...prev.modules,
+        [id]: enabled,
+      },
+    }));
+  }, []);
+
+  const setAdzanPreset = useCallback((adzanPreset: AdzanPresetId) => {
+    setSettings((prev) => ({
+      ...prev,
+      adzanPreset,
+    }));
+  }, []);
+
+  const setAdzanCustomFile = useCallback((path: string, name: string) => {
+    setSettings((prev) => ({
+      ...prev,
+      adzanPreset: 'custom',
+      adzanCustomPath: path,
+      adzanCustomName: name,
     }));
   }, []);
 
@@ -814,9 +925,12 @@ export function useThemeSettings() {
     setMaxSatellites,
     setSatelliteEnabled,
     setPrayerEnabled,
+    setModuleEnabled,
     setPrayerCity,
     setAdzanAudioEnabled,
     setAdzanVolume,
+    setAdzanPreset,
+    setAdzanCustomFile,
     setWindowsNotificationsEnabled,
     setShowMiniLyricsInIdle,
     setDefaultFocusMode,

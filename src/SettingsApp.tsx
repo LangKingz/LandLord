@@ -1,14 +1,20 @@
 import React, { CSSProperties, useEffect, useRef, useState } from 'react';
 import {
+  CalendarDays,
   Check,
+  ClipboardList,
   Compass,
+  Cpu,
   Crosshair,
   Download,
   Eye,
+  FileAudio,
+  FolderOpen,
   Ghost,
   LayoutTemplate,
   Minus,
   MoonStar,
+  Music,
   Palette,
   Plus,
   Power,
@@ -16,13 +22,16 @@ import {
   RefreshCw,
   RotateCcw,
   Shield,
+  SlidersHorizontal,
   Sparkles,
   Square,
+  StickyNote,
+  Timer,
   Volume2,
   X,
 } from 'lucide-react';
 import { DragonBotAvatar } from './components/DragonBotAvatar';
-import { adzanPlayer } from './utils/adzanAudio';
+import { ADZAN_PRESET_OPTIONS, adzanPlayer } from './utils/adzanAudio';
 import {
   ACCENT_SWATCHES,
   AUTO_HIDE_PRESET_APPS,
@@ -35,11 +44,13 @@ import {
   AutoHideMode,
   DualToneGlowId,
   MascotEyeColorMode,
+  ModuleId,
   SatelliteId,
 } from './types/dragonland';
 
 type SettingsTabId =
   | 'general'
+  | 'modules'
   | 'appearance'
   | 'mascot'
   | 'prayer'
@@ -52,11 +63,76 @@ const SIDEBAR_ITEMS: Array<{
   Icon: React.ComponentType<{ className?: string; strokeWidth?: number }>;
 }> = [
   { id: 'general', label: 'General & Startup', Icon: LayoutTemplate },
+  { id: 'modules', label: 'Modules & Tabs', Icon: SlidersHorizontal },
   { id: 'appearance', label: 'Appearance & Aura', Icon: Palette },
   { id: 'mascot', label: 'Mascot', Icon: Ghost },
   { id: 'prayer', label: 'Prayer & Reminder', Icon: MoonStar },
   { id: 'satellites', label: 'Satellites', Icon: Radio },
   { id: 'updates', label: 'Updates & Brand', Icon: Download },
+];
+
+const MODULE_CONTROLS: Array<{
+  id: ModuleId;
+  label: string;
+  desc: string;
+  badge?: string;
+  Icon: React.ComponentType<{ className?: string; strokeWidth?: number }>;
+}> = [
+  {
+    id: 'media',
+    label: 'Media & Lyrics',
+    desc: 'Pemutar lagu Windows SMTC, cover glass, dan lirik sinkron',
+    Icon: Music,
+  },
+  {
+    id: 'prayer',
+    label: 'Prayer & Reminder',
+    desc: 'Jadwal sholat Kemenag, animasi langit, dan suara adzan',
+    badge: 'Opsional',
+    Icon: MoonStar,
+  },
+  {
+    id: 'focus',
+    label: 'Pomodoro & To-Do',
+    desc: 'Timer fokus Pomodoro dan daftar tugas harian',
+    Icon: Timer,
+  },
+  {
+    id: 'system',
+    label: 'CPU & RAM Monitor',
+    desc: 'Grafik utilitas CPU dan memori real-time',
+    Icon: Cpu,
+  },
+  {
+    id: 'clipboard',
+    label: 'Clipboard Manager',
+    desc: 'Riwayat 8 teks & tautan terakhir tersimpan otomatis',
+    Icon: ClipboardList,
+  },
+  {
+    id: 'notes',
+    label: 'Quick Scratchpad',
+    desc: 'Catatan cepat minimalis auto-save ke penyimpanan lokal',
+    Icon: StickyNote,
+  },
+  {
+    id: 'controls',
+    label: 'System Quick Controls',
+    desc: 'Slider brightness, Snipping Tool, Mute Audio, Bluetooth & Color Picker',
+    Icon: SlidersHorizontal,
+  },
+  {
+    id: 'shelf',
+    label: 'Quick File Shelf (Drag & Drop)',
+    desc: 'Area lempar file sementara dari Explorer ke dalam notch',
+    Icon: FolderOpen,
+  },
+  {
+    id: 'calendar',
+    label: 'Kalender & Agenda',
+    desc: 'Kalender mingguan mini dan pengingat agenda terjadwal',
+    Icon: CalendarDays,
+  },
 ];
 
 const AURA_PALETTES: Array<{
@@ -117,9 +193,12 @@ export function SettingsApp() {
     setMaxSatellites,
     setSatelliteEnabled,
     setPrayerEnabled,
+    setModuleEnabled,
     setPrayerCity,
     setAdzanAudioEnabled,
     setAdzanVolume,
+    setAdzanPreset,
+    setAdzanCustomFile,
     setWindowsNotificationsEnabled,
     setShowMiniLyricsInIdle,
     setDefaultFocusMode,
@@ -187,6 +266,13 @@ export function SettingsApp() {
     if (!customAppDraft.trim()) return;
     addAutoHideCustomApp(customAppDraft);
     setCustomAppDraft('');
+  };
+
+  const handlePickCustomAdzanFile = async () => {
+    const picked = await window.dragonland?.pickAdzanAudioFile();
+    if (picked) {
+      setAdzanCustomFile(picked.path, picked.name);
+    }
   };
 
   const accent = computed.accent;
@@ -744,6 +830,72 @@ export function SettingsApp() {
             </div>
           )}
 
+          {activeTab === 'modules' && (
+            <div className="space-y-4">
+              <div>
+                <h2 className="text-[14px] font-semibold text-white">
+                  Modules &amp; Tabs
+                </h2>
+                <p className="text-[11px] text-zinc-500 mt-0.5">
+                  Aktifkan atau sembunyikan tab fitur di Bottom Dock notch sesuai alur kerja Anda.
+                </p>
+              </div>
+
+              <div className="space-y-2">
+                {MODULE_CONTROLS.map((mod) => {
+                  const enabled = settings.modules[mod.id];
+                  const ModIcon = mod.Icon;
+                  return (
+                    <button
+                      key={mod.id}
+                      type="button"
+                      onClick={() => setModuleEnabled(mod.id, !enabled)}
+                      className="w-full rounded-xl border border-white/[0.08] bg-white/[0.025] hover:bg-white/[0.045] p-3 flex items-center justify-between gap-3 text-left transition-colors cursor-pointer"
+                      style={
+                        enabled
+                          ? { borderColor: `${accent}55` }
+                          : undefined
+                      }
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div
+                          className="w-8 h-8 rounded-lg flex items-center justify-center border border-white/[0.07] bg-white/[0.03] shrink-0"
+                          style={
+                            enabled
+                              ? {
+                                  color: accent,
+                                  borderColor: `${accent}44`,
+                                  backgroundColor: `${accent}14`,
+                                }
+                              : { color: '#71717A' }
+                          }
+                        >
+                          <ModIcon strokeWidth={1.75} className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="text-[11.5px] font-medium text-zinc-100 truncate">
+                              {mod.label}
+                            </span>
+                            {mod.badge && (
+                              <span className="px-1.5 py-0.5 rounded bg-white/[0.06] text-[9px] font-medium text-zinc-400">
+                                {mod.badge}
+                              </span>
+                            )}
+                          </div>
+                          <span className="block text-[10px] text-zinc-500 truncate mt-0.5">
+                            {mod.desc}
+                          </span>
+                        </div>
+                      </div>
+                      <TogglePill checked={enabled} accentColor={accent} />
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {activeTab === 'appearance' && (
             <div className="space-y-4">
               <div>
@@ -1270,7 +1422,7 @@ export function SettingsApp() {
                 </div>
               </div>
 
-              {/* Adzan Audio + Volume + Test Button */}
+              {/* Adzan Audio + Presets + Custom File + Volume + Test Button */}
               <div
                 className={`rounded-xl border border-white/[0.08] bg-white/[0.025] p-3.5 space-y-3 transition-opacity ${
                   settings.prayerEnabled
@@ -1298,7 +1450,7 @@ export function SettingsApp() {
                         Putar Suara Adzan
                       </span>
                       <span className="block text-[10px] text-zinc-500">
-                        Memutar public/sounds/adzan.mp3 atau nada pengingat lembut saat waktu masuk.
+                        Putar audio Adzan merdu otomatis (atau fallback nada lembut offline) saat waktu masuk.
                       </span>
                     </div>
                   </div>
@@ -1308,10 +1460,65 @@ export function SettingsApp() {
                   />
                 </button>
 
+                {/* Adzan Voice Preset Selector */}
+                <div className="space-y-2 pt-2.5 border-t border-white/[0.07]">
+                  <span className="block text-[10.5px] font-medium text-zinc-300">
+                    Pilihan Suara Adzan
+                  </span>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {ADZAN_PRESET_OPTIONS.map((opt) => {
+                      const active = settings.adzanPreset === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setAdzanPreset(opt.id)}
+                          className="p-2 rounded-lg border text-left transition-all cursor-pointer bg-white/[0.02] hover:bg-white/[0.05]"
+                          style={
+                            active
+                              ? {
+                                  borderColor: accent,
+                                  backgroundColor: `${accent}14`,
+                                }
+                              : { borderColor: 'rgba(255,255,255,0.08)' }
+                          }
+                        >
+                          <span className="block text-[10.5px] font-medium text-zinc-100 truncate">
+                            {opt.label}
+                          </span>
+                          <span className="block text-[9px] text-zinc-500 truncate mt-0.5">
+                            {opt.id === 'custom' && settings.adzanCustomName
+                              ? settings.adzanCustomName
+                              : opt.subtitle}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Custom MP3 Picker */}
+                  <div className="flex items-center justify-between gap-2 pt-1">
+                    <span className="text-[10px] text-zinc-400 truncate">
+                      {settings.adzanCustomName
+                        ? `File terpilih: ${settings.adzanCustomName}`
+                        : 'Opsional: Gunakan file .mp3 lokal untuk offline penuh'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handlePickCustomAdzanFile()}
+                      className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-white/10 bg-white/[0.04] hover:bg-white/[0.08] text-[10px] font-medium text-zinc-200 cursor-pointer shrink-0 transition-colors"
+                    >
+                      <FileAudio strokeWidth={1.75} className="w-3 h-3" />
+                      Pilih File MP3 Sendiri
+                    </button>
+                  </div>
+                </div>
+
+                {/* Volume Slider */}
                 <div className="space-y-2 pt-2.5 border-t border-white/[0.07]">
                   <div className="flex items-center justify-between">
                     <span className="text-[10.5px] text-zinc-300">
-                      Volume Suara Adzan
+                      Volume Adzan
                     </span>
                     <span className="text-[10.5px] tabular-nums text-zinc-400">
                       {Math.round(settings.adzanVolume * 100)}%
@@ -1323,7 +1530,11 @@ export function SettingsApp() {
                     max={1}
                     step={0.05}
                     value={settings.adzanVolume}
-                    onChange={(e) => setAdzanVolume(Number(e.target.value))}
+                    onChange={(e) => {
+                      const vol = Number(e.target.value);
+                      setAdzanVolume(vol);
+                      adzanPlayer.setVolume(vol);
+                    }}
                     className="dragonland-slider w-full"
                     style={{
                       background: `linear-gradient(to right, ${accent} 0%, ${accent} ${adzanVolPct}%, rgba(113,113,122,0.3) ${adzanVolPct}%, rgba(113,113,122,0.3) 100%)`,
@@ -1331,9 +1542,10 @@ export function SettingsApp() {
                   />
                 </div>
 
+                {/* Test / Stop Audio Button */}
                 <div className="flex items-center justify-between pt-1">
                   <span className="text-[10px] text-zinc-500">
-                    Uji pemutaran suara adzan pada level volume di atas.
+                    Uji pemutaran suara Adzan sesuai pilihan di atas.
                   </span>
                   <button
                     type="button"
@@ -1341,7 +1553,11 @@ export function SettingsApp() {
                       if (isTestingAdzan) {
                         adzanPlayer.stop();
                       } else {
-                        adzanPlayer.play(settings.adzanVolume);
+                        adzanPlayer.play({
+                          volume: settings.adzanVolume,
+                          preset: settings.adzanPreset,
+                          customPath: settings.adzanCustomPath,
+                        });
                       }
                     }}
                     className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-[10.5px] font-medium cursor-pointer transition-colors ${
@@ -1356,7 +1572,7 @@ export function SettingsApp() {
                           strokeWidth={2}
                           className="w-3 h-3 fill-current"
                         />
-                        Hentikan Tes
+                        Hentikan Suara Adzan
                       </>
                     ) : (
                       <>

@@ -9,6 +9,13 @@ import { CursorTrackingPayload } from '../types/dragonland';
 
 type AvatarPhase = 'tracking' | 'idle-relaxed' | 'drowsy' | 'sleep';
 type WakeStage = 'none' | 'opening' | 'happy' | 'settling';
+type EasterEggId = 'none' | 'shades' | 'aurora-flame' | 'sparkle-hop';
+
+const EASTER_EGG_SEQUENCE: Exclude<EasterEggId, 'none'>[] = [
+  'shades',
+  'aurora-flame',
+  'sparkle-hop',
+];
 
 interface DragonBotAvatarProps {
   cursor: CursorTrackingPayload | null;
@@ -70,8 +77,12 @@ export const DragonBotAvatar: React.FC<DragonBotAvatarProps> = ({
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [isBlinking, setIsBlinking] = useState(false);
   const [wakeStage, setWakeStage] = useState<WakeStage>('none');
+  const [easterEgg, setEasterEgg] = useState<EasterEggId>('none');
   const prevWasSleepingRef = useRef(false);
   const wakeTimersRef = useRef<number[]>([]);
+  const clickTimestampsRef = useRef<number[]>([]);
+  const eggIndexRef = useRef(0);
+  const eggTimerRef = useRef<number | null>(null);
 
   const targetX = useMotionValue(0);
   const targetY = useMotionValue(0);
@@ -105,8 +116,36 @@ export const DragonBotAvatar: React.FC<DragonBotAvatarProps> = ({
   useEffect(() => {
     return () => {
       clearWakeTimers();
+      if (eggTimerRef.current !== null) {
+        window.clearTimeout(eggTimerRef.current);
+      }
     };
   }, []);
+
+  const handleAvatarClick = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const now = Date.now();
+    const recent = clickTimestampsRef.current.filter((t) => now - t <= 2000);
+    recent.push(now);
+    clickTimestampsRef.current = recent;
+
+    if (recent.length >= 4) {
+      clickTimestampsRef.current = [];
+      const chosen =
+        EASTER_EGG_SEQUENCE[eggIndexRef.current % EASTER_EGG_SEQUENCE.length];
+      eggIndexRef.current =
+        (eggIndexRef.current + 1) % EASTER_EGG_SEQUENCE.length;
+
+      setEasterEgg(chosen);
+      if (eggTimerRef.current !== null) {
+        window.clearTimeout(eggTimerRef.current);
+      }
+      eggTimerRef.current = window.setTimeout(() => {
+        setEasterEgg('none');
+        eggTimerRef.current = null;
+      }, 3200);
+    }
+  };
 
   // Wake-up wave transition (~1.8s) whenever sleeping mascot wakes up on hover or cursor movement
   useEffect(() => {
@@ -284,16 +323,24 @@ export const DragonBotAvatar: React.FC<DragonBotAvatarProps> = ({
     };
   }, [isMuted, phase]);
 
-  const isActive = isInteracting || isWakingUp;
-  const isSleeping = isActuallySleeping && !isWakingUp;
+  const isSparkleEgg = easterEgg === 'sparkle-hop' && !isMuted && !isSlim;
+  const isShadesEgg = easterEgg === 'shades' && !isMuted && !isSlim;
+  const isFlameEgg = easterEgg === 'aurora-flame' && !isMuted && !isSlim;
+  const isActive = isInteracting || isWakingUp || easterEgg !== 'none';
+  const isSleeping = isActuallySleeping && !isWakingUp && easterEgg === 'none';
   const isDrowsy = phase === 'drowsy' && !isMuted && !isActive && !isCelebrating;
   const isMusicBouncing = isPlaying && !isMuted && !isSleeping && !isSlim;
   const showDynamicHeadset = isPlaying && !isMuted && !isSleeping;
   const isHappySquint =
-    (isCelebrating || wakeStage === 'happy') && !isMuted && !isSleeping && !isSlim;
+    (isCelebrating || wakeStage === 'happy') &&
+    !isMuted &&
+    !isSleeping &&
+    !isSlim &&
+    !isSparkleEgg;
   const isWakeOpening = wakeStage === 'opening' && !isMuted && !isSleeping;
   const showWakePaw = isWakingUp && !isMuted && !isSleeping && !isSlim;
-  const showOvalEyes = !isMuted && !isSleeping && !isHappySquint;
+  const showOvalEyes =
+    !isMuted && !isSleeping && !isHappySquint && !isSparkleEgg;
 
   const avatarScale = Math.max(0.85, Math.min(1.35, scale));
   const svgWidth = Math.round((isSlim ? 32 : 42) * avatarScale);
@@ -308,23 +355,28 @@ export const DragonBotAvatar: React.FC<DragonBotAvatarProps> = ({
 
   return (
     <motion.div
-      className="relative flex items-center justify-center shrink-0 select-none"
+      onClick={handleAvatarClick}
+      className="relative flex items-center justify-center shrink-0 select-none cursor-pointer"
       animate={{
-        scale: isWakingUp ? 1.1 : isActive ? 1.04 : 1,
-        y: isWakingUp
-          ? [0, -2, 0]
-          : isMusicBouncing
-            ? [0, -1.9, 0, -0.9, 0]
-            : 0,
+        scale: isSparkleEgg ? 1.12 : isWakingUp ? 1.1 : isActive ? 1.04 : 1,
+        y: isSparkleEgg
+          ? [0, -6, 0, -4, 0]
+          : isWakingUp
+            ? [0, -2, 0]
+            : isMusicBouncing
+              ? [0, -1.9, 0, -0.9, 0]
+              : 0,
         rotate: isMusicBouncing ? [-1.8, 1.8, -1.8] : 0,
       }}
       transition={{
         scale: { type: 'spring', stiffness: 400, damping: 24 },
-        y: isWakingUp
-          ? { duration: 0.3, ease: 'easeOut' }
-          : isMusicBouncing
-            ? { duration: 0.96, repeat: Infinity, ease: 'easeInOut' }
-            : { duration: 0.2 },
+        y: isSparkleEgg
+          ? { duration: 0.78, repeat: Infinity, ease: 'easeInOut' }
+          : isWakingUp
+            ? { duration: 0.3, ease: 'easeOut' }
+            : isMusicBouncing
+              ? { duration: 0.96, repeat: Infinity, ease: 'easeInOut' }
+              : { duration: 0.2 },
         rotate: isMusicBouncing
           ? { duration: 1.92, repeat: Infinity, ease: 'easeInOut' }
           : { duration: 0.2 },
@@ -357,6 +409,18 @@ export const DragonBotAvatar: React.FC<DragonBotAvatarProps> = ({
               <feMergeNode in="SourceGraphic" />
             </feMerge>
           </filter>
+
+          <linearGradient
+            id={`aurora-flame-${uid}`}
+            x1="50%"
+            y1="0%"
+            x2="50%"
+            y2="100%"
+          >
+            <stop offset="0%" stopColor="#38BDF8" />
+            <stop offset="50%" stopColor="#8B5CF6" />
+            <stop offset="100%" stopColor="#FB923C" />
+          </linearGradient>
         </defs>
 
         {/* Dynamic Minimalist Headset when Media is Playing */}
@@ -584,8 +648,131 @@ export const DragonBotAvatar: React.FC<DragonBotAvatarProps> = ({
               }}
               transition={{ duration: 0.15 }}
             />
+
+            {/* Easter Egg #3: Sparkling Star Eyes (✦ ✦) */}
+            <AnimatePresence>
+              {isSparkleEgg && (
+                <motion.path
+                  key={`sparkle-eye-${cx}`}
+                  d={`M ${cx} 15.2 L ${cx + 1.35} 18.9 L ${cx + 4.8} 20.3 L ${cx + 1.35} 21.7 L ${cx} 25.4 L ${cx - 1.35} 21.7 L ${cx - 4.8} 20.3 L ${cx - 1.35} 18.9 Z`}
+                  fill="#FDE047"
+                  stroke={eyeColor}
+                  strokeWidth={0.6}
+                  filter={`url(#${eyeGlowId})`}
+                  style={{
+                    transformBox: 'fill-box',
+                    transformOrigin: 'center',
+                  }}
+                  initial={{ opacity: 0, scale: 0.3, rotate: -30 }}
+                  animate={{
+                    opacity: 1,
+                    scale: [0.92, 1.16, 0.92],
+                    rotate: [0, 12, -12, 0],
+                  }}
+                  exit={{ opacity: 0, scale: 0.3 }}
+                  transition={{
+                    opacity: { duration: 0.16 },
+                    scale: { duration: 0.7, repeat: Infinity, ease: 'easeInOut' },
+                    rotate: { duration: 0.9, repeat: Infinity, ease: 'easeInOut' },
+                  }}
+                />
+              )}
+            </AnimatePresence>
           </g>
         ))}
+
+        {/* Easter Egg #1: Cool Shades Sunglasses */}
+        <AnimatePresence>
+          {isShadesEgg && (
+            <motion.g
+              key="chibi-cool-shades"
+              initial={{ opacity: 0, y: -11 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -10 }}
+              transition={{ type: 'spring', stiffness: 360, damping: 22 }}
+            >
+              <line
+                x1={13.5}
+                y1={17.8}
+                x2={17.2}
+                y2={18.2}
+                stroke="rgba(255,255,255,0.4)"
+                strokeWidth={1.2}
+              />
+              <line
+                x1={42.8}
+                y1={18.2}
+                x2={46.5}
+                y2={17.8}
+                stroke="rgba(255,255,255,0.4)"
+                strokeWidth={1.2}
+              />
+              <rect
+                x={16.5}
+                y={15.8}
+                width={11.8}
+                height={7.4}
+                rx={2.2}
+                fill="#09090D"
+                stroke="rgba(255,255,255,0.42)"
+                strokeWidth={1}
+              />
+              <rect
+                x={31.7}
+                y={15.8}
+                width={11.8}
+                height={7.4}
+                rx={2.2}
+                fill="#09090D"
+                stroke="rgba(255,255,255,0.42)"
+                strokeWidth={1}
+              />
+              <path
+                d="M 28.3 18.4 Q 30 17.6 31.7 18.4"
+                fill="none"
+                stroke="rgba(255,255,255,0.45)"
+                strokeWidth={1.2}
+              />
+              <motion.path
+                d="M 18.5 21.8 L 22.8 17 L 24.4 17 L 20.1 21.8 Z"
+                fill="rgba(255,255,255,0.45)"
+                animate={{ opacity: [0.35, 0.85, 0.35] }}
+                transition={{ duration: 1.2, repeat: Infinity }}
+              />
+              <motion.path
+                d="M 33.7 21.8 L 38 17 L 39.6 17 L 35.3 21.8 Z"
+                fill="rgba(255,255,255,0.45)"
+                animate={{ opacity: [0.35, 0.85, 0.35] }}
+                transition={{ duration: 1.2, repeat: Infinity, delay: 0.15 }}
+              />
+            </motion.g>
+          )}
+        </AnimatePresence>
+
+        {/* Easter Egg #2: Mini Aurora Flame Breath */}
+        <AnimatePresence>
+          {isFlameEgg && (
+            <motion.g
+              key="chibi-aurora-flame"
+              style={{ transformOrigin: '30px 28px' }}
+              initial={{ opacity: 0, scale: 0.3 }}
+              animate={{
+                opacity: [0.85, 1, 0.85],
+                scale: [0.92, 1.15, 0.96],
+              }}
+              exit={{ opacity: 0, scale: 0.3 }}
+              transition={{ duration: 0.45, repeat: Infinity, ease: 'easeInOut' }}
+            >
+              <path
+                d="M 27.2 28.4 C 24.8 32.5 27.6 36.8 30 37.8 C 32.4 36.8 35.2 32.5 32.8 28.4 Q 30 30.2 27.2 28.4 Z"
+                fill={`url(#aurora-flame-${uid})`}
+                filter={`url(#${eyeGlowId})`}
+              />
+              <circle cx={25.5} cy={35} r={0.9} fill="#38BDF8" />
+              <circle cx={34.5} cy={34.6} r={0.9} fill="#FB923C" />
+            </motion.g>
+          )}
+        </AnimatePresence>
 
         {/* Tiny Chibi Dragon Paw Wave on Wake-Up (~1.8s) */}
         <AnimatePresence>
