@@ -450,11 +450,16 @@ function loadInitialSettings(): ThemeSettings {
 
 export function useThemeSettings() {
   const [settings, setSettings] = useState<ThemeSettings>(loadInitialSettings);
-  const skipIpcBroadcastRef = useRef(false);
+  const skipSyncRef = useRef(false);
   const hasMountedRef = useRef(false);
 
-  // Sync localStorage & broadcast real-time IPC updates to other Electron windows
+  // Sync localStorage & broadcast real-time IPC updates only from the originating window
   useEffect(() => {
+    if (skipSyncRef.current) {
+      skipSyncRef.current = false;
+      return;
+    }
+
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
     } catch {
@@ -463,37 +468,38 @@ export function useThemeSettings() {
 
     if (!hasMountedRef.current) {
       hasMountedRef.current = true;
-      window.dragonland?.sendSettingsUpdate(settings);
-      return;
-    }
-
-    if (skipIpcBroadcastRef.current) {
-      skipIpcBroadcastRef.current = false;
+      const isSettingsWin = window.location.hash.toLowerCase().includes('settings');
+      if (!isSettingsWin) {
+        window.dragonland?.sendSettingsUpdate(settings);
+      }
       return;
     }
 
     window.dragonland?.sendSettingsUpdate(settings);
   }, [settings]);
 
-  // Listen for settings changes made in the other Electron window (SettingsWindow <-> NotchWindow)
+  // Listen for authoritative updates from the other Electron window (SettingsWindow <-> NotchWindow)
   useEffect(() => {
-    if (!window.dragonland) return;
+    if (window.dragonland) {
+      void window.dragonland.getLatestSettings().then((remote) => {
+        if (!remote) return;
+        skipSyncRef.current = true;
+        hasMountedRef.current = true;
+        setSettings(sanitizeThemeSettings(remote));
+      });
 
-    void window.dragonland.getLatestSettings().then((remote) => {
-      if (!remote) return;
-      skipIpcBroadcastRef.current = true;
-      setSettings(sanitizeThemeSettings(remote));
-    });
-
-    const unsub = window.dragonland.onSettingsUpdated((incoming) => {
-      skipIpcBroadcastRef.current = true;
-      setSettings(sanitizeThemeSettings(incoming));
-    });
+      return window.dragonland.onSettingsUpdated((incoming) => {
+        skipSyncRef.current = true;
+        hasMountedRef.current = true;
+        setSettings(sanitizeThemeSettings(incoming));
+      });
+    }
 
     const onStorage = (e: StorageEvent) => {
       if (e.key === STORAGE_KEY && e.newValue) {
         try {
-          skipIpcBroadcastRef.current = true;
+          skipSyncRef.current = true;
+          hasMountedRef.current = true;
           setSettings(
             sanitizeThemeSettings(JSON.parse(e.newValue) as Partial<ThemeSettings>)
           );
@@ -503,9 +509,7 @@ export function useThemeSettings() {
       }
     };
     window.addEventListener('storage', onStorage);
-
     return () => {
-      unsub();
       window.removeEventListener('storage', onStorage);
     };
   }, []);
