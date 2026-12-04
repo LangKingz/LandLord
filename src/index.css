@@ -71,20 +71,25 @@ input[type="color"].dragonland-color-input::-webkit-color-swatch {
   border-radius: 8px;
 }
 
-/* Sleek micro-scrollbar for mini agenda / checklist / scratchpad */
-.dragonland-scroll::-webkit-scrollbar {
-  width: 4px;
+/* Sleek micro-scrollbar for mini agenda / checklist / scratchpad & Settings window */
+.dragonland-scroll::-webkit-scrollbar,
+.settings-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
 }
 
-.dragonland-scroll::-webkit-scrollbar-track {
+.dragonland-scroll::-webkit-scrollbar-track,
+.settings-scroll::-webkit-scrollbar-track {
   background: transparent;
 }
 
-.dragonland-scroll::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.16);
+.dragonland-scroll::-webkit-scrollbar-thumb,
+.settings-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.15);
   border-radius: 9999px;
 }
 
-.dragonland-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.3);
+.dragonland-scroll::-webkit-scrollbar-thumb:hover,
+.settings-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.28);
 }

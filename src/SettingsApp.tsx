@@ -1,17 +1,21 @@
-import React, { CSSProperties, useEffect, useState } from 'react';
+import React, { CSSProperties, useEffect, useRef, useState } from 'react';
 import {
+  Check,
   Compass,
   Crosshair,
   Download,
+  Eye,
   Ghost,
   LayoutTemplate,
   Minus,
   MoonStar,
   Palette,
+  Plus,
   Power,
   Radio,
   RefreshCw,
   RotateCcw,
+  Shield,
   Sparkles,
   Square,
   Volume2,
@@ -21,12 +25,14 @@ import { DragonBotAvatar } from './components/DragonBotAvatar';
 import { adzanPlayer } from './utils/adzanAudio';
 import {
   ACCENT_SWATCHES,
+  AUTO_HIDE_PRESET_APPS,
   NOTCH_SCALE_PRESETS,
   THEME_PRESETS,
   useThemeSettings,
 } from './hooks/useThemeSettings';
 import {
   AppUpdateInfo,
+  AutoHideMode,
   DualToneGlowId,
   MascotEyeColorMode,
   SatelliteId,
@@ -100,6 +106,7 @@ export function SettingsApp() {
     setAuraIntensity,
     setMascotEyeMode,
     setMascotEyeColor,
+    setMascotEyeTracking,
     setAutoLyrics,
     setNotchScale,
     setBackgroundColor,
@@ -116,19 +123,25 @@ export function SettingsApp() {
     setWindowsNotificationsEnabled,
     setShowMiniLyricsInIdle,
     setDefaultFocusMode,
-    setAutoHideOnBrowse,
+    setAutoHideMode,
+    toggleAutoHidePreset,
+    addAutoHideCustomApp,
+    removeAutoHideCustomApp,
     setAutoCheckUpdates,
     resetTheme,
   } = useThemeSettings();
 
   const [activeTab, setActiveTab] = useState<SettingsTabId>('general');
   const [cityDraft, setCityDraft] = useState(settings.prayerCity);
+  const [customAppDraft, setCustomAppDraft] = useState('');
   const [appVersion, setAppVersion] = useState('1.0.0');
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
   const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
   const [autoStartEnabled, setAutoStartEnabled] = useState(false);
   const [isTestingAdzan, setIsTestingAdzan] = useState(false);
   const [previewMusicPlaying, setPreviewMusicPlaying] = useState(true);
+  const [previewSleeping, setPreviewSleeping] = useState(false);
+  const sleepPreviewTimerRef = useRef<number | null>(null);
   const [previewMouse, setPreviewMouse] = useState<{
     x: number;
     y: number;
@@ -152,8 +165,29 @@ export function SettingsApp() {
     return () => {
       unsub();
       adzanPlayer.stop();
+      if (sleepPreviewTimerRef.current !== null) {
+        window.clearTimeout(sleepPreviewTimerRef.current);
+      }
     };
   }, []);
+
+  const handleTestWakeUpWave = () => {
+    if (sleepPreviewTimerRef.current !== null) {
+      window.clearTimeout(sleepPreviewTimerRef.current);
+    }
+    setPreviewMusicPlaying(false);
+    setPreviewSleeping(true);
+    sleepPreviewTimerRef.current = window.setTimeout(() => {
+      setPreviewSleeping(false);
+      sleepPreviewTimerRef.current = null;
+    }, 1050);
+  };
+
+  const handleAddCustomApp = () => {
+    if (!customAppDraft.trim()) return;
+    addAutoHideCustomApp(customAppDraft);
+    setCustomAppDraft('');
+  };
 
   const accent = computed.accent;
   const standbyPct = ((settings.standbyWidth - 140) / (260 - 140)) * 100;
@@ -184,7 +218,7 @@ export function SettingsApp() {
 
   return (
     <div
-      className="w-full h-full flex flex-col bg-[#09090B] text-zinc-100 select-none overflow-hidden"
+      className="w-full h-screen flex flex-col bg-[#09090B] text-zinc-100 select-none overflow-hidden"
       style={{ ['--accent-color' as string]: accent } as CSSProperties}
     >
       {/* Minimalist Draggable Titlebar */}
@@ -244,9 +278,9 @@ export function SettingsApp() {
       </header>
 
       {/* Main Split Workspace: Left Sidebar + Right Content Area */}
-      <div className="flex-1 min-h-0 flex">
+      <div className="flex flex-1 min-h-0 overflow-hidden">
         {/* Left Navigation Sidebar */}
-        <aside className="w-[196px] shrink-0 border-r border-white/[0.07] bg-[#08080A] p-3 flex flex-col justify-between">
+        <aside className="w-[196px] shrink-0 border-r border-white/[0.07] bg-[#08080A] p-3 flex flex-col justify-between overflow-y-auto settings-scroll">
           <nav className="space-y-1" aria-label="Kategori Pengaturan">
             {SIDEBAR_ITEMS.map(({ id, label, Icon }) => {
               const active = activeTab === id;
@@ -310,7 +344,8 @@ export function SettingsApp() {
         </aside>
 
         {/* Right Panel Content */}
-        <main className="flex-1 min-w-0 p-5 flex flex-col justify-between overflow-hidden">
+        <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+          <main className="flex-1 min-h-0 overflow-y-auto settings-scroll p-5 pb-8">
           {activeTab === 'general' && (
             <div className="space-y-3.5">
               <div>
@@ -459,60 +494,252 @@ export function SettingsApp() {
                 </div>
               </div>
 
+              {/* Smart Auto-Hide / Stealth Mode */}
+              <div className="rounded-xl border border-white/[0.08] bg-white/[0.025] p-3.5 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Shield
+                      strokeWidth={1.75}
+                      className="w-3.5 h-3.5 shrink-0"
+                      style={{
+                        color:
+                          settings.autoHideMode !== 'off' ? accent : '#71717A',
+                      }}
+                    />
+                    <div>
+                      <span className="block text-[11px] font-medium text-zinc-100">
+                        Smart Auto-Hide / Stealth Mode
+                      </span>
+                      <span className="block text-[9.5px] text-zinc-500">
+                        Otomatis mengecilkan notch saat aplikasi tertentu aktif di depan.
+                      </span>
+                    </div>
+                  </div>
+                  <span className="px-2 py-0.5 rounded-md bg-white/[0.04] border border-white/[0.08] text-[9.5px] font-mono text-zinc-400 shrink-0">
+                    {settings.autoHideMode}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  {(
+                    [
+                      {
+                        id: 'off',
+                        label: 'Off (Selalu Tampil)',
+                        desc: 'Notch selalu tampil di atas jendela',
+                      },
+                      {
+                        id: 'browser',
+                        label: 'Browser Only',
+                        desc: 'Chrome, Edge, Brave, Firefox, Opera',
+                      },
+                      {
+                        id: 'maximized',
+                        label: 'Semua Aplikasi Maximized / Fullscreen',
+                        desc: 'Sembunyi saat kerja layar penuh, muncul saat minimize/Desktop',
+                      },
+                      {
+                        id: 'custom',
+                        label: 'Custom App List',
+                        desc: 'Pilih aplikasi preset atau tambah proses .exe sendiri',
+                      },
+                    ] as Array<{ id: AutoHideMode; label: string; desc: string }>
+                  ).map((opt) => {
+                    const active = settings.autoHideMode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setAutoHideMode(opt.id)}
+                        className="p-2.5 rounded-xl border text-left transition-all cursor-pointer bg-white/[0.02] hover:bg-white/[0.05]"
+                        style={
+                          active
+                            ? {
+                                borderColor: accent,
+                                backgroundColor: `${accent}14`,
+                              }
+                            : { borderColor: 'rgba(255,255,255,0.08)' }
+                        }
+                      >
+                        <span className="block text-[10.5px] font-medium text-zinc-100">
+                          {opt.label}
+                        </span>
+                        <span className="block text-[9.5px] text-zinc-500 mt-0.5 leading-snug">
+                          {opt.desc}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {settings.autoHideMode === 'custom' && (
+                  <div className="pt-2.5 border-t border-white/[0.07] space-y-2.5">
+                    <div>
+                      <span className="block text-[10px] font-medium text-zinc-400 mb-1.5">
+                        Daftar Centang Cepat
+                      </span>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {AUTO_HIDE_PRESET_APPS.map((presetApp) => {
+                          const checked = settings.autoHidePresets[presetApp.id];
+                          return (
+                            <button
+                              key={presetApp.id}
+                              type="button"
+                              onClick={() => toggleAutoHidePreset(presetApp.id)}
+                              className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-left transition-colors cursor-pointer bg-white/[0.02] hover:bg-white/[0.05]"
+                              style={
+                                checked
+                                  ? {
+                                      borderColor: `${accent}88`,
+                                      backgroundColor: `${accent}16`,
+                                    }
+                                  : { borderColor: 'rgba(255,255,255,0.08)' }
+                              }
+                            >
+                              <span
+                                className="w-3.5 h-3.5 rounded flex items-center justify-center border shrink-0 transition-colors"
+                                style={
+                                  checked
+                                    ? {
+                                        backgroundColor: accent,
+                                        borderColor: accent,
+                                      }
+                                    : {
+                                        borderColor: 'rgba(255,255,255,0.25)',
+                                      }
+                                }
+                              >
+                                {checked && (
+                                  <Check
+                                    strokeWidth={2.5}
+                                    className="w-2.5 h-2.5 text-white"
+                                  />
+                                )}
+                              </span>
+                              <span className="text-[10px] font-medium text-zinc-200 truncate">
+                                {presetApp.label}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <span className="block text-[10px] font-medium text-zinc-400">
+                        Tambah Proses .exe Custom
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          value={customAppDraft}
+                          onChange={(e) => setCustomAppDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              handleAddCustomApp();
+                            }
+                          }}
+                          placeholder="misal: code.exe, photoshop.exe"
+                          maxLength={48}
+                          className="flex-1 bg-white/[0.04] border border-white/10 rounded-lg px-2.5 py-1.5 text-[10.5px] font-mono text-white placeholder:text-zinc-600 outline-none focus:border-white/25"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleAddCustomApp}
+                          className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-white/10 bg-white/[0.05] hover:bg-white/[0.1] text-[10.5px] font-medium text-zinc-100 cursor-pointer shrink-0"
+                        >
+                          <Plus strokeWidth={2} className="w-3 h-3" />
+                          Tambah
+                        </button>
+                      </div>
+
+                      {settings.autoHideCustomApps.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 pt-1">
+                          {settings.autoHideCustomApps.map((exe) => (
+                            <span
+                              key={exe}
+                              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border border-white/10 bg-white/[0.04] text-[10px] font-mono text-zinc-300"
+                            >
+                              {exe}
+                              <button
+                                type="button"
+                                onClick={() => removeAutoHideCustomApp(exe)}
+                                aria-label={`Hapus ${exe}`}
+                                className="text-zinc-500 hover:text-rose-400 cursor-pointer"
+                              >
+                                <X strokeWidth={2} className="w-2.5 h-2.5" />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
               {/* Behavior & Windows Startup Switches */}
-              <div className="rounded-xl border border-white/[0.08] bg-white/[0.025] p-3 grid grid-cols-2 gap-x-5 gap-y-2">
-                {(
-                  [
-                    {
-                      label: 'Jalankan Otomatis saat Windows Startup',
-                      checked: autoStartEnabled,
-                      onToggle: () => void handleToggleAutoStart(),
-                    },
-                    {
-                      label: 'Auto-Hide Saat Browsing',
-                      checked: settings.autoHideOnBrowse,
-                      onToggle: () =>
-                        setAutoHideOnBrowse(!settings.autoHideOnBrowse),
-                    },
-                    {
-                      label: 'Focus Mode Default',
-                      checked: settings.defaultFocusMode,
-                      onToggle: () =>
-                        setDefaultFocusMode(!settings.defaultFocusMode),
-                    },
-                    {
-                      label: 'Auto-Lyrics Media',
-                      checked: settings.autoLyrics,
-                      onToggle: () => setAutoLyrics(!settings.autoLyrics),
-                    },
-                    {
-                      label: 'Mini Lyrics di Standby',
-                      checked: settings.showMiniLyricsInIdle,
-                      onToggle: () =>
-                        setShowMiniLyricsInIdle(!settings.showMiniLyricsInIdle),
-                    },
-                    {
-                      label: 'Notifikasi Windows di Notch',
-                      checked: settings.windowsNotificationsEnabled,
-                      onToggle: () =>
-                        setWindowsNotificationsEnabled(
-                          !settings.windowsNotificationsEnabled
-                        ),
-                    },
-                  ] as const
-                ).map((item) => (
-                  <button
-                    key={item.label}
-                    type="button"
-                    onClick={item.onToggle}
-                    className="flex items-center justify-between text-left cursor-pointer"
-                  >
-                    <span className="text-[10.5px] text-zinc-200 truncate pr-2">
-                      {item.label}
+              <div className="rounded-xl border border-white/[0.08] bg-white/[0.025] p-3 space-y-2.5">
+                <button
+                  type="button"
+                  onClick={() => void handleToggleAutoStart()}
+                  className="w-full flex items-center justify-between pb-2.5 border-b border-white/[0.07] text-left cursor-pointer"
+                >
+                  <div>
+                    <span className="block text-[11px] font-medium text-zinc-100">
+                      Jalankan Otomatis saat Windows Startup
                     </span>
-                    <TogglePill checked={item.checked} accentColor={accent} />
-                  </button>
-                ))}
+                    <span className="block text-[9.5px] text-zinc-500">
+                      Otomatis aktif setelah instalasi pertama dan langsung siap saat Windows login.
+                    </span>
+                  </div>
+                  <TogglePill checked={autoStartEnabled} accentColor={accent} />
+                </button>
+
+                <div className="grid grid-cols-2 gap-x-5 gap-y-2">
+                  {(
+                    [
+                      {
+                        label: 'Focus Mode Default',
+                        checked: settings.defaultFocusMode,
+                        onToggle: () =>
+                          setDefaultFocusMode(!settings.defaultFocusMode),
+                      },
+                      {
+                        label: 'Auto-Lyrics Media',
+                        checked: settings.autoLyrics,
+                        onToggle: () => setAutoLyrics(!settings.autoLyrics),
+                      },
+                      {
+                        label: 'Mini Lyrics di Standby',
+                        checked: settings.showMiniLyricsInIdle,
+                        onToggle: () =>
+                          setShowMiniLyricsInIdle(!settings.showMiniLyricsInIdle),
+                      },
+                      {
+                        label: 'Notifikasi Windows di Notch',
+                        checked: settings.windowsNotificationsEnabled,
+                        onToggle: () =>
+                          setWindowsNotificationsEnabled(
+                            !settings.windowsNotificationsEnabled
+                          ),
+                      },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.label}
+                      type="button"
+                      onClick={item.onToggle}
+                      className="flex items-center justify-between text-left cursor-pointer"
+                    >
+                      <span className="text-[10.5px] text-zinc-200 truncate pr-2">
+                        {item.label}
+                      </span>
+                      <TogglePill checked={item.checked} accentColor={accent} />
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
           )}
@@ -746,7 +973,7 @@ export function SettingsApp() {
                   Chibi Dragon Mascot
                 </h2>
                 <p className="text-[11px] text-zinc-500 mt-0.5">
-                  Atur warna mata maskot dan uji ekspresi headset saat musik diputar.
+                  Atur warna mata, mode Eye-Tracking / Mode Santai, serta uji animasi maskot.
                 </p>
               </div>
 
@@ -760,7 +987,7 @@ export function SettingsApp() {
                   });
                 }}
                 onMouseLeave={() => setPreviewMouse(null)}
-                className="relative rounded-2xl border border-white/[0.08] bg-[#050507] h-32 flex flex-col items-center justify-center overflow-hidden"
+                className="relative rounded-2xl border border-white/[0.08] bg-[#050507] h-36 flex flex-col items-center justify-center overflow-hidden"
               >
                 {computed.auraColors && (
                   <div
@@ -782,43 +1009,95 @@ export function SettingsApp() {
                             windowX: 0,
                             windowY: 0,
                             windowWidth: 500,
-                            windowHeight: 130,
+                            windowHeight: 144,
                             screenWidth: 1920,
                             screenHeight: 1080,
                             timestamp: 0,
                           }
                         : null
                     }
-                    idleSeconds={0}
-                    isHovered={true}
+                    idleSeconds={previewSleeping ? 65 : 0}
+                    isHovered={!previewSleeping}
                     isExpanded={false}
                     isFocusMode={false}
                     isMuted={false}
-                    isPlaying={previewMusicPlaying}
+                    isPlaying={!previewSleeping && previewMusicPlaying}
+                    eyeTrackingEnabled={settings.mascotEyeTracking}
                     accentColor={accent}
                     eyeColor={computed.mascotEyeColor}
                     scale={1.35}
                   />
                   <div className="text-left">
                     <p className="text-[11px] font-medium text-white">
-                      {previewMusicPlaying
-                        ? 'Musik Aktif (Headset + Bounce)'
-                        : 'Mode Standby (Eye Tracking)'}
+                      {previewSleeping
+                        ? 'Tidur (Menunggu Wake-Up Wave...)'
+                        : previewMusicPlaying
+                          ? 'Musik Aktif (Headset + Bounce)'
+                          : settings.mascotEyeTracking
+                            ? 'Mode Standby (Eye Tracking)'
+                            : 'Mode Santai (Chill Mode)'}
                     </p>
                     <p className="text-[9.5px] text-zinc-500">
-                      Arahkan kursor di kotak ini untuk mencoba lirikan mata.
+                      {settings.mascotEyeTracking
+                        ? 'Arahkan kursor di kotak ini untuk mencoba lirikan mata.'
+                        : 'Mata menatap tenang ke depan dengan lirikan halus sesekali.'}
                     </p>
                   </div>
                 </div>
 
+                <div className="relative z-10 mt-2.5 flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPreviewSleeping(false);
+                      setPreviewMusicPlaying((p) => !p);
+                    }}
+                    className="px-3 py-1 rounded-full border border-white/10 bg-white/[0.04] hover:bg-white/[0.09] text-[10px] font-medium text-zinc-200 cursor-pointer transition-colors"
+                  >
+                    {previewMusicPlaying
+                      ? 'Simulasikan Standby'
+                      : 'Simulasikan Musik + Headset'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleTestWakeUpWave}
+                    className="px-3 py-1 rounded-full border border-white/10 bg-white/[0.04] hover:bg-white/[0.09] text-[10px] font-medium text-zinc-200 cursor-pointer transition-colors"
+                  >
+                    Tes Wake-Up Wave
+                  </button>
+                </div>
+              </div>
+
+              {/* Eye-Tracking Toggle (Tracking vs Chill Mode) */}
+              <div className="rounded-xl border border-white/[0.08] bg-white/[0.025] p-3.5">
                 <button
                   type="button"
-                  onClick={() => setPreviewMusicPlaying((p) => !p)}
-                  className="relative z-10 mt-2.5 px-3 py-1 rounded-full border border-white/10 bg-white/[0.04] hover:bg-white/[0.09] text-[10px] font-medium text-zinc-200 cursor-pointer transition-colors"
+                  onClick={() =>
+                    setMascotEyeTracking(!settings.mascotEyeTracking)
+                  }
+                  className="w-full flex items-center justify-between gap-3 cursor-pointer"
                 >
-                  {previewMusicPlaying
-                    ? 'Simulasikan Standby'
-                    : 'Simulasikan Musik + Headset'}
+                  <div className="flex items-center gap-2.5 text-left">
+                    <Eye
+                      strokeWidth={1.75}
+                      className="w-4 h-4 shrink-0"
+                      style={{
+                        color: settings.mascotEyeTracking ? accent : '#71717A',
+                      }}
+                    />
+                    <div>
+                      <span className="block text-[11.5px] font-medium text-zinc-100">
+                        Ikuti Kursor (Eye-Tracking)
+                      </span>
+                      <span className="block text-[10px] text-zinc-500">
+                        Saat OFF (Mode Santai / Chill), mata menatap tenang ke depan dengan kedipan natural &amp; lirikan ringan sesekali.
+                      </span>
+                    </div>
+                  </div>
+                  <TogglePill
+                    checked={settings.mascotEyeTracking}
+                    accentColor={accent}
+                  />
                 </button>
               </div>
 
@@ -1333,12 +1612,16 @@ export function SettingsApp() {
             </div>
           )}
 
+          </main>
+
           {/* Subtle Sync Status Footer */}
-          <div className="pt-2 border-t border-white/[0.06] flex items-center justify-between text-[10px] text-zinc-500">
+          <footer className="shrink-0 px-5 py-2.5 border-t border-white/[0.06] flex items-center justify-between text-[10px] text-zinc-500 bg-[#09090B]">
             <span>Perubahan tersinkron real-time ke Notch</span>
-            <span className="font-mono">{settings.layoutMode} · {settings.notchScale.toFixed(2)}x</span>
-          </div>
-        </main>
+            <span className="font-mono">
+              {settings.layoutMode} · {settings.notchScale.toFixed(2)}x
+            </span>
+          </footer>
+        </div>
       </div>
     </div>
   );

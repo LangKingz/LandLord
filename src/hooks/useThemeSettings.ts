@@ -1,5 +1,7 @@
 import { CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AutoHideMode,
+  AutoHidePresetAppId,
   DualToneGlowId,
   LayoutMode,
   MascotEyeColorMode,
@@ -11,6 +13,25 @@ import {
 
 const STORAGE_KEY = 'dragonland_theme_settings_v1';
 
+export const AUTO_HIDE_PRESET_APPS: Array<{
+  id: AutoHidePresetAppId;
+  label: string;
+  sampleExe: string;
+}> = [
+  { id: 'vscode', label: 'VS Code', sampleExe: 'code.exe' },
+  { id: 'office', label: 'Word / Excel', sampleExe: 'winword.exe' },
+  { id: 'figma', label: 'Figma', sampleExe: 'figma.exe' },
+  { id: 'discord', label: 'Discord', sampleExe: 'discord.exe' },
+  { id: 'games', label: 'Games', sampleExe: 'Fullscreen / Game' },
+];
+
+export function normalizeProcessInput(raw: string): string {
+  const base = raw.trim().split(/[/\\]/).pop() ?? '';
+  const cleaned = base.toLowerCase().replace(/\s+/g, ' ').trim();
+  if (!cleaned) return '';
+  return cleaned.endsWith('.exe') ? cleaned : `${cleaned}.exe`;
+}
+
 export const DEFAULT_THEME_SETTINGS: ThemeSettings = {
   preset: 'solid-black',
   layoutMode: 'attached',
@@ -19,6 +40,7 @@ export const DEFAULT_THEME_SETTINGS: ThemeSettings = {
   auraIntensity: 0.3,
   mascotEyeMode: 'white',
   mascotEyeColor: '#38BDF8',
+  mascotEyeTracking: true,
   showAvatarHeadset: false,
   autoLyrics: false,
   notchScale: 1.1,
@@ -40,6 +62,15 @@ export const DEFAULT_THEME_SETTINGS: ThemeSettings = {
   showMiniLyricsInIdle: false,
   defaultFocusMode: false,
   autoHideOnBrowse: true,
+  autoHideMode: 'browser',
+  autoHidePresets: {
+    vscode: true,
+    office: false,
+    figma: false,
+    discord: false,
+    games: true,
+  },
+  autoHideCustomApps: [],
   autoCheckUpdates: true,
 };
 
@@ -182,6 +213,33 @@ function sanitizeThemeSettings(
   const maxSatRaw = Number(parsed.maxSatellites);
   const maxSatellites: 1 | 2 = maxSatRaw === 1 ? 1 : 2;
 
+  const validAutoHideModes: AutoHideMode[] = [
+    'off',
+    'browser',
+    'maximized',
+    'custom',
+  ];
+  const autoHideMode: AutoHideMode = validAutoHideModes.includes(
+    parsed.autoHideMode as AutoHideMode
+  )
+    ? (parsed.autoHideMode as AutoHideMode)
+    : parsed.autoHideOnBrowse === false
+      ? 'off'
+      : DEFAULT_THEME_SETTINGS.autoHideMode;
+
+  const autoHideCustomApps: string[] = [];
+  if (Array.isArray(parsed.autoHideCustomApps)) {
+    const seen = new Set<string>();
+    for (const rawApp of parsed.autoHideCustomApps) {
+      if (typeof rawApp !== 'string') continue;
+      const norm = normalizeProcessInput(rawApp);
+      if (norm && !seen.has(norm)) {
+        seen.add(norm);
+        autoHideCustomApps.push(norm);
+      }
+    }
+  }
+
   return {
     preset,
     layoutMode,
@@ -197,6 +255,10 @@ function sanitizeThemeSettings(
       parsed.mascotEyeColor ?? DEFAULT_THEME_SETTINGS.mascotEyeColor,
       DEFAULT_THEME_SETTINGS.mascotEyeColor
     ),
+    mascotEyeTracking:
+      typeof parsed.mascotEyeTracking === 'boolean'
+        ? parsed.mascotEyeTracking
+        : DEFAULT_THEME_SETTINGS.mascotEyeTracking,
     showAvatarHeadset:
       typeof parsed.showAvatarHeadset === 'boolean'
         ? parsed.showAvatarHeadset
@@ -264,10 +326,31 @@ function sanitizeThemeSettings(
         ? parsed.showMiniLyricsInIdle
         : DEFAULT_THEME_SETTINGS.showMiniLyricsInIdle,
     defaultFocusMode: Boolean(parsed.defaultFocusMode),
-    autoHideOnBrowse:
-      typeof parsed.autoHideOnBrowse === 'boolean'
-        ? parsed.autoHideOnBrowse
-        : DEFAULT_THEME_SETTINGS.autoHideOnBrowse,
+    autoHideOnBrowse: autoHideMode !== 'off',
+    autoHideMode,
+    autoHidePresets: {
+      vscode:
+        typeof parsed.autoHidePresets?.vscode === 'boolean'
+          ? parsed.autoHidePresets.vscode
+          : DEFAULT_THEME_SETTINGS.autoHidePresets.vscode,
+      office:
+        typeof parsed.autoHidePresets?.office === 'boolean'
+          ? parsed.autoHidePresets.office
+          : DEFAULT_THEME_SETTINGS.autoHidePresets.office,
+      figma:
+        typeof parsed.autoHidePresets?.figma === 'boolean'
+          ? parsed.autoHidePresets.figma
+          : DEFAULT_THEME_SETTINGS.autoHidePresets.figma,
+      discord:
+        typeof parsed.autoHidePresets?.discord === 'boolean'
+          ? parsed.autoHidePresets.discord
+          : DEFAULT_THEME_SETTINGS.autoHidePresets.discord,
+      games:
+        typeof parsed.autoHidePresets?.games === 'boolean'
+          ? parsed.autoHidePresets.games
+          : DEFAULT_THEME_SETTINGS.autoHidePresets.games,
+    },
+    autoHideCustomApps,
     autoCheckUpdates:
       typeof parsed.autoCheckUpdates === 'boolean'
         ? parsed.autoCheckUpdates
@@ -398,6 +481,13 @@ export function useThemeSettings() {
       ...prev,
       mascotEyeMode: 'custom',
       mascotEyeColor: normalizeHex(mascotEyeColor, '#FFFFFF'),
+    }));
+  }, []);
+
+  const setMascotEyeTracking = useCallback((mascotEyeTracking: boolean) => {
+    setSettings((prev) => ({
+      ...prev,
+      mascotEyeTracking,
     }));
   }, []);
 
@@ -545,6 +635,48 @@ export function useThemeSettings() {
     setSettings((prev) => ({
       ...prev,
       autoHideOnBrowse,
+      autoHideMode: autoHideOnBrowse
+        ? prev.autoHideMode === 'off'
+          ? 'browser'
+          : prev.autoHideMode
+        : 'off',
+    }));
+  }, []);
+
+  const setAutoHideMode = useCallback((autoHideMode: AutoHideMode) => {
+    setSettings((prev) => ({
+      ...prev,
+      autoHideMode,
+      autoHideOnBrowse: autoHideMode !== 'off',
+    }));
+  }, []);
+
+  const toggleAutoHidePreset = useCallback((id: AutoHidePresetAppId) => {
+    setSettings((prev) => ({
+      ...prev,
+      autoHidePresets: {
+        ...prev.autoHidePresets,
+        [id]: !prev.autoHidePresets[id],
+      },
+    }));
+  }, []);
+
+  const addAutoHideCustomApp = useCallback((rawName: string) => {
+    const norm = normalizeProcessInput(rawName);
+    if (!norm) return;
+    setSettings((prev) => {
+      if (prev.autoHideCustomApps.includes(norm)) return prev;
+      return {
+        ...prev,
+        autoHideCustomApps: [...prev.autoHideCustomApps, norm],
+      };
+    });
+  }, []);
+
+  const removeAutoHideCustomApp = useCallback((target: string) => {
+    setSettings((prev) => ({
+      ...prev,
+      autoHideCustomApps: prev.autoHideCustomApps.filter((a) => a !== target),
     }));
   }, []);
 
@@ -670,6 +802,7 @@ export function useThemeSettings() {
     setAuraIntensity,
     setMascotEyeMode,
     setMascotEyeColor,
+    setMascotEyeTracking,
     setShowAvatarHeadset,
     setAutoLyrics,
     setNotchScale,
@@ -688,6 +821,10 @@ export function useThemeSettings() {
     setShowMiniLyricsInIdle,
     setDefaultFocusMode,
     setAutoHideOnBrowse,
+    setAutoHideMode,
+    toggleAutoHidePreset,
+    addAutoHideCustomApp,
+    removeAutoHideCustomApp,
     setAutoCheckUpdates,
     resetTheme,
   };

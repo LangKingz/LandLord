@@ -85,6 +85,7 @@ export interface WindowContextState {
   isBrowsing: boolean;
   isBrowserActive: boolean;
   isFullscreen: boolean;
+  isMaximized: boolean;
   shouldAutoHide: boolean;
 }
 

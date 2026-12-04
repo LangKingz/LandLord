@@ -6,6 +6,7 @@ const DEFAULT_CONTEXT: WindowContextState = {
   isBrowsing: false,
   isBrowserActive: false,
   isFullscreen: false,
+  isMaximized: false,
   shouldAutoHide: false,
 };
 

@@ -83,6 +83,7 @@ export interface WindowContextState {
   isBrowsing: boolean;
   isBrowserActive: boolean;
   isFullscreen: boolean;
+  isMaximized: boolean;
   shouldAutoHide: boolean;
 }
 
@@ -189,6 +190,15 @@ export type DualToneGlowId =
   | 'emerald-cyan'
   | 'accent-pair';
 
+export type AutoHideMode = 'off' | 'browser' | 'maximized' | 'custom';
+
+export type AutoHidePresetAppId =
+  | 'vscode'
+  | 'office'
+  | 'figma'
+  | 'discord'
+  | 'games';
+
 export interface SatellitePreferences {
   wifi: boolean;
   reminder: boolean;
@@ -202,6 +212,7 @@ export interface ThemeSettings {
   auraIntensity: number;
   mascotEyeMode: MascotEyeColorMode;
   mascotEyeColor: string;
+  mascotEyeTracking: boolean;
   showAvatarHeadset: boolean;
   autoLyrics: boolean;
   notchScale: number;
@@ -220,6 +231,9 @@ export interface ThemeSettings {
   showMiniLyricsInIdle: boolean;
   defaultFocusMode: boolean;
   autoHideOnBrowse: boolean;
+  autoHideMode: AutoHideMode;
+  autoHidePresets: Record<AutoHidePresetAppId, boolean>;
+  autoHideCustomApps: string[];
   autoCheckUpdates: boolean;
 }
 

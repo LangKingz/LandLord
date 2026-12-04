@@ -222,7 +222,7 @@ export function App() {
   const visibleSatellites = candidateSatellites.slice(0, settings.maxSatellites);
   const wifiHandledByPill =
     visibleSatellites.includes('wifi') &&
-    !(settings.autoHideOnBrowse && windowContext.shouldAutoHide) &&
+    !(settings.autoHideMode !== 'off' && windowContext.shouldAutoHide) &&
     !isFocusMode;
 
   useEffect(() => {
@@ -284,7 +284,7 @@ export function App() {
     !isExpanded &&
     !isToastOverlayVisible &&
     !isVolumeHudVisible &&
-    settings.autoHideOnBrowse &&
+    settings.autoHideMode !== 'off' &&
     windowContext.shouldAutoHide;
   const isSlimFocus =
     !isExpanded &&
@@ -1140,6 +1140,7 @@ export function App() {
                   isMuted={effectiveMuted}
                   isPlaying={media.status === 'Playing'}
                   isVolumeActive={true}
+                  eyeTrackingEnabled={settings.mascotEyeTracking}
                   accentColor={volumeBarColor}
                   eyeColor={computed.mascotEyeColor}
                   isLightSurface={computed.isLightSurface}
@@ -1209,6 +1210,7 @@ export function App() {
                   isMuted={effectiveMuted}
                   isPlaying={media.status === 'Playing'}
                   isCelebrating={pomodoro.isCompleted}
+                  eyeTrackingEnabled={settings.mascotEyeTracking}
                   accentColor={computed.accent}
                   eyeColor={computed.mascotEyeColor}
                   isLightSurface={computed.isLightSurface}
@@ -1244,6 +1246,7 @@ export function App() {
                       isMuted={effectiveMuted}
                       isPlaying={media.status === 'Playing'}
                       isCelebrating={pomodoro.isCompleted}
+                      eyeTrackingEnabled={settings.mascotEyeTracking}
                       accentColor={computed.accent}
                       eyeColor={computed.mascotEyeColor}
                       isLightSurface={computed.isLightSurface}
@@ -1429,6 +1432,7 @@ export function App() {
                       isMuted={effectiveMuted}
                       isPlaying={media.status === 'Playing'}
                       isCelebrating={pomodoro.isCompleted}
+                      eyeTrackingEnabled={settings.mascotEyeTracking}
                       accentColor={computed.accent}
                       eyeColor={computed.mascotEyeColor}
                       isLightSurface={computed.isLightSurface}

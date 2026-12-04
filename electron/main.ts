@@ -102,6 +102,7 @@ export interface WindowContextState {
   isBrowsing: boolean;
   isBrowserActive: boolean;
   isFullscreen: boolean;
+  isMaximized: boolean;
   shouldAutoHide: boolean;
 }
 
@@ -136,6 +137,7 @@ const INITIAL_WINDOW_CONTEXT: WindowContextState = {
   isBrowsing: false,
   isBrowserActive: false,
   isFullscreen: false,
+  isMaximized: false,
   shouldAutoHide: false,
 };
 
@@ -151,6 +153,45 @@ const BROWSER_PROCESSES = new Set([
   'waterfox',
 ]);
 
+const PRESET_PROCESS_GROUPS: Record<string, string[]> = {
+  vscode: ['code', 'code - insiders', 'vscodium'],
+  office: ['winword', 'excel', 'powerpnt', 'onenote', 'soffice.bin', 'wps', 'et', 'wpp'],
+  figma: ['figma', 'figma_agent'],
+  discord: ['discord', 'discordptb', 'discordcanary'],
+  games: [
+    'valorant',
+    'valorant-win64-shipping',
+    'league of legends',
+    'leagueclient',
+    'leagueclientux',
+    'genshinimpact',
+    'starrail',
+    'zenlesszonezero',
+    'wuthering waves',
+    'cs2',
+    'dota2',
+    'robloxplayerbeta',
+    'javaw',
+    'minecraft',
+    'minecraft.windows',
+    'gta5',
+    'gtav',
+    'rdr2',
+    'cyberpunk2077',
+    'eldenring',
+    'r5apex',
+    'fortniteclient-win64-shipping',
+    'overwatch',
+    'rocketleague',
+    'pubg',
+    'tslgame',
+    'steam',
+    'epicgameslauncher',
+    'riotclientservices',
+    'battle.net',
+  ],
+};
+
 const IGNORED_DESKTOP_PROCESSES = new Set([
   '',
   'progman',
@@ -159,6 +200,7 @@ const IGNORED_DESKTOP_PROCESSES = new Set([
   'searchhost',
   'startmenuexperiencehost',
   'lockapp',
+  'landlord',
   'dragonland',
   'electron',
 ]);
@@ -226,6 +268,17 @@ let workerStopped = false;
 let latestMediaState: WindowsMediaState = { ...EMPTY_MEDIA_STATE };
 let latestVolumeState: VolumeState = { ...INITIAL_VOLUME_STATE };
 let latestWindowContext: WindowContextState = { ...INITIAL_WINDOW_CONTEXT };
+let lastForegroundSnapshot: {
+  processName: string;
+  isFullscreenRaw: boolean;
+  isMaximizedRaw: boolean;
+  className: string;
+} = {
+  processName: '',
+  isFullscreenRaw: false,
+  isMaximizedRaw: false,
+  className: '',
+};
 let latestTelemetry: SystemTelemetryPayload = {
   hasBattery: false,
   batteryPercent: 100,
@@ -334,6 +387,7 @@ namespace DragonlandNative {
         [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
         [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
         [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hWnd);
+        [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr hWnd);
         [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
         [DllImport("user32.dll")] static extern IntPtr GetDesktopWindow();
         [DllImport("user32.dll")] static extern IntPtr GetShellWindow();
@@ -449,15 +503,15 @@ namespace DragonlandNative {
             try {
                 IntPtr hwnd = GetForegroundWindow();
                 if (hwnd == IntPtr.Zero || IsIconic(hwnd) || !IsWindowVisible(hwnd)) {
-                    return "|0|0|";
+                    return "|0|0|0|";
                 }
                 if (hwnd == GetDesktopWindow() || hwnd == GetShellWindow()) {
-                    return "explorer|0|0|workerw";
+                    return "explorer|0|0|0|workerw";
                 }
                 IntPtr root = GetAncestor(hwnd, 2);
                 if (root == IntPtr.Zero) root = hwnd;
                 if (IsIconic(root) || !IsWindowVisible(root)) {
-                    return "|0|0|";
+                    return "|0|0|0|";
                 }
                 uint pid;
                 GetWindowThreadProcessId(root, out pid);
@@ -472,6 +526,7 @@ namespace DragonlandNative {
                 GetClassName(root, sb, sb.Capacity);
                 string cls = sb.ToString().ToLowerInvariant();
                 bool fullscreen = false;
+                bool maximized = IsZoomed(root) || IsZoomed(hwnd);
                 RECT r;
                 if (GetWindowRect(root, out r)) {
                     int w = r.Right - r.Left;
@@ -483,12 +538,15 @@ namespace DragonlandNative {
                         if (mon != IntPtr.Zero && GetMonitorInfo(mon, ref mi)) {
                             fullscreen = r.Left <= mi.rcMonitor.Left && r.Top <= mi.rcMonitor.Top &&
                                          r.Right >= mi.rcMonitor.Right && r.Bottom >= mi.rcMonitor.Bottom;
+                            bool coversWork = r.Left <= mi.rcWork.Left + 2 && r.Top <= mi.rcWork.Top + 2 &&
+                                              r.Right >= mi.rcWork.Right - 2 && r.Bottom >= mi.rcWork.Bottom - 2;
+                            maximized = maximized || coversWork;
                         }
                     }
                 }
-                return proc + "|" + (fullscreen ? "1" : "0") + "|" + pid + "|" + cls;
+                return proc + "|" + (fullscreen ? "1" : "0") + "|" + (maximized ? "1" : "0") + "|" + pid + "|" + cls;
             } catch {
-                return "|0|0|";
+                return "|0|0|0|";
             }
         }
     }
@@ -910,6 +968,107 @@ function formatSourceApp(rawAppId: string): string {
   return rawAppId.split(/[.!\\]/)[0] || rawAppId;
 }
 
+type AutoHideMode = 'off' | 'browser' | 'maximized' | 'custom';
+
+const DEFAULT_AUTO_HIDE_PRESETS: Record<string, boolean> = {
+  vscode: true,
+  office: false,
+  figma: false,
+  discord: false,
+  games: true,
+};
+
+function recomputeWindowContextAndNotify() {
+  const { processName, isFullscreenRaw, isMaximizedRaw, className } =
+    lastForegroundSnapshot;
+
+  const isDesktopShell =
+    IGNORED_DESKTOP_PROCESSES.has(processName) ||
+    DESKTOP_SHELL_CLASSES.has(className) ||
+    (processName === 'explorer' &&
+      className !== 'cabinetwclass' &&
+      className !== 'explorewclass');
+
+  const isBrowserActive = !isDesktopShell && BROWSER_PROCESSES.has(processName);
+  const isFullscreen = !isDesktopShell && isFullscreenRaw;
+  const isMaximized = !isDesktopShell && isMaximizedRaw;
+
+  const rawMode = latestThemeSettings?.autoHideMode;
+  const autoHideMode: AutoHideMode =
+    rawMode === 'off' ||
+    rawMode === 'browser' ||
+    rawMode === 'maximized' ||
+    rawMode === 'custom'
+      ? rawMode
+      : latestThemeSettings?.autoHideOnBrowse === false
+        ? 'off'
+        : 'browser';
+
+  let shouldAutoHide = false;
+
+  if (autoHideMode === 'browser') {
+    shouldAutoHide = isBrowserActive;
+  } else if (autoHideMode === 'maximized') {
+    shouldAutoHide = !isDesktopShell && (isMaximized || isFullscreen);
+  } else if (autoHideMode === 'custom' && !isDesktopShell) {
+    const presetMap =
+      latestThemeSettings?.autoHidePresets &&
+      typeof latestThemeSettings.autoHidePresets === 'object'
+        ? (latestThemeSettings.autoHidePresets as Record<string, unknown>)
+        : DEFAULT_AUTO_HIDE_PRESETS;
+
+    const customMatchSet = new Set<string>();
+    for (const [presetKey, procList] of Object.entries(PRESET_PROCESS_GROUPS)) {
+      const enabled =
+        typeof presetMap[presetKey] === 'boolean'
+          ? Boolean(presetMap[presetKey])
+          : Boolean(DEFAULT_AUTO_HIDE_PRESETS[presetKey]);
+      if (enabled) {
+        for (const p of procList) customMatchSet.add(p);
+      }
+    }
+
+    const customList = latestThemeSettings?.autoHideCustomApps;
+    if (Array.isArray(customList)) {
+      for (const rawEntry of customList) {
+        if (typeof rawEntry !== 'string') continue;
+        const normalized = rawEntry
+          .trim()
+          .toLowerCase()
+          .replace(/\.exe$/i, '');
+        if (normalized) customMatchSet.add(normalized);
+      }
+    }
+
+    const gamesPresetActive =
+      typeof presetMap.games === 'boolean'
+        ? Boolean(presetMap.games)
+        : Boolean(DEFAULT_AUTO_HIDE_PRESETS.games);
+    const matchesFullscreenGame =
+      gamesPresetActive && isFullscreen && !isBrowserActive;
+
+    shouldAutoHide =
+      customMatchSet.has(processName) || matchesFullscreenGame;
+  }
+
+  latestWindowContext = {
+    processName,
+    isBrowsing: isBrowserActive,
+    isBrowserActive,
+    isFullscreen,
+    isMaximized,
+    shouldAutoHide,
+  };
+
+  if (
+    mainWindow &&
+    !mainWindow.isDestroyed() &&
+    !mainWindow.webContents.isLoading()
+  ) {
+    mainWindow.webContents.send('window:context-update', latestWindowContext);
+  }
+}
+
 async function resolveItunesArtwork(
   lookupKey: string,
   title: string,
@@ -1011,44 +1170,27 @@ function handleWorkerStdoutLine(rawLine: string) {
     const parts = line.slice(3).split('|');
     const processName = (parts[0] ?? '').trim().toLowerCase();
     const isFullscreenRaw = parts[1] === '1';
-    const pid = Number(parts[2] ?? 0);
-    const className = (parts[3] ?? '').trim().toLowerCase();
+    const isMaximizedRaw = parts[2] === '1';
+    const pid = Number(parts[3] ?? 0);
+    const className = (parts[4] ?? '').trim().toLowerCase();
 
-    // Ignore Dragonland's own window focus so interacting with the notch doesn't flip context
+    // Ignore Landlord's own window focus so interacting with the notch doesn't flip context
     if (
       pid === process.pid ||
+      processName === 'landlord' ||
       processName === 'dragonland' ||
       processName === 'electron'
     ) {
       return;
     }
 
-    const isDesktopShell =
-      IGNORED_DESKTOP_PROCESSES.has(processName) ||
-      DESKTOP_SHELL_CLASSES.has(className) ||
-      (processName === 'explorer' &&
-        className !== 'cabinetwclass' &&
-        className !== 'explorewclass');
-
-    const isBrowserActive = !isDesktopShell && BROWSER_PROCESSES.has(processName);
-    const isFullscreen = !isDesktopShell && isFullscreenRaw;
-    const shouldAutoHide = isBrowserActive || isFullscreen;
-
-    latestWindowContext = {
+    lastForegroundSnapshot = {
       processName,
-      isBrowsing: isBrowserActive,
-      isBrowserActive,
-      isFullscreen,
-      shouldAutoHide,
+      isFullscreenRaw,
+      isMaximizedRaw,
+      className,
     };
-
-    if (
-      mainWindow &&
-      !mainWindow.isDestroyed() &&
-      !mainWindow.webContents.isLoading()
-    ) {
-      mainWindow.webContents.send('window:context-update', latestWindowContext);
-    }
+    recomputeWindowContextAndNotify();
     return;
   }
 
@@ -2208,6 +2350,7 @@ function registerIpcHandlers() {
     (event, nextSettings: Record<string, unknown>) => {
       if (!nextSettings || typeof nextSettings !== 'object') return;
       latestThemeSettings = nextSettings;
+      recomputeWindowContextAndNotify();
 
       if (
         mainWindow &&
