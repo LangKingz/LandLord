@@ -205,7 +205,7 @@ export function usePrayerSchedule(enabled: boolean, city: string, now: Date) {
     adzanTimerRef.current = window.setTimeout(() => {
       setActiveAdzan(null);
       adzanTimerRef.current = null;
-    }, 10000);
+    }, 180000);
   }, [enabled, timings, now, todayKey]);
 
   useEffect(() => {

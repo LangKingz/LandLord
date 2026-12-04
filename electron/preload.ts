@@ -12,6 +12,7 @@ export interface InteractiveRegionsPayload {
   satellites: HitRect[];
   settings: HitRect | null;
   isDragging: boolean;
+  scale?: number;
 }
 
 export interface SystemTelemetryPayload {
@@ -273,6 +274,54 @@ const dragonlandApi = {
 
   openExternal: (url: string): Promise<boolean> => {
     return ipcRenderer.invoke('app:open-external', url);
+  },
+
+  openSettings: (): void => {
+    ipcRenderer.send('settings:open');
+  },
+
+  closeSettingsWindow: (): void => {
+    ipcRenderer.send('settings:close');
+  },
+
+  minimizeSettingsWindow: (): void => {
+    ipcRenderer.send('settings:minimize');
+  },
+
+  sendSettingsUpdate: (settings: unknown): void => {
+    ipcRenderer.send('settings:update', settings);
+  },
+
+  getLatestSettings: (): Promise<unknown> => {
+    return ipcRenderer.invoke('settings:get-latest');
+  },
+
+  onSettingsUpdated: (callback: (settings: unknown) => void): (() => void) => {
+    const listener = (_event: IpcRendererEvent, settings: unknown) => {
+      callback(settings);
+    };
+    ipcRenderer.on('settings:updated', listener);
+    return () => {
+      ipcRenderer.removeListener('settings:updated', listener);
+    };
+  },
+
+  getAutoStart: (): Promise<boolean> => {
+    return ipcRenderer.invoke('startup:get');
+  },
+
+  setAutoStart: (enabled: boolean): Promise<boolean> => {
+    return ipcRenderer.invoke('startup:set', enabled);
+  },
+
+  onToggleFocusRequested: (callback: () => void): (() => void) => {
+    const listener = () => {
+      callback();
+    };
+    ipcRenderer.on('notch:toggle-focus', listener);
+    return () => {
+      ipcRenderer.removeListener('notch:toggle-focus', listener);
+    };
   },
 
   resetPosition: (): void => {

@@ -1,9 +1,9 @@
 {
-  "name": "dragonland",
+  "name": "landlord",
   "version": "1.0.0",
-  "description": "Dragonland - Interactive Always-on-Top Windows Notch & Dynamic Island with Robot Mascot",
+  "description": "Landlord - Interactive Always-on-Top Windows Notch & Dynamic Island with Chibi Dragon Mascot",
   "main": "dist-electron/main.js",
-  "author": "Dragonland",
+  "author": "Langkingz",
   "license": "MIT",
   "scripts": {
     "dev:vite": "vite",
@@ -34,17 +34,20 @@
     "wait-on": "^9.0.0"
   },
   "build": {
-    "appId": "com.dragonland.notch",
-    "productName": "Dragonland",
+    "appId": "com.langkingz.landlord",
+    "productName": "Landlord",
     "directories": {
       "output": "release"
     },
     "files": [
       "dist/**/*",
       "dist-electron/**/*",
+      "assets/**/*",
+      "build/**/*",
       "package.json"
     ],
     "win": {
+      "icon": "build/icon.ico",
       "target": [
         {
           "target": "nsis",
@@ -62,7 +65,9 @@
     },
     "nsis": {
       "oneClick": false,
-      "allowToChangeInstallationDirectory": true
+      "allowToChangeInstallationDirectory": true,
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico"
     }
   }
 }

@@ -10,6 +10,7 @@ export interface InteractiveRegionsPayload {
   satellites: HitRect[];
   settings: HitRect | null;
   isDragging: boolean;
+  scale?: number;
 }
 
 export interface SystemTelemetryPayload {
@@ -135,6 +136,15 @@ export interface DragonlandBridge extends ElectronMediaAPI {
   getAppVersion: () => Promise<string>;
   checkForUpdates: () => Promise<AppUpdateInfo>;
   openExternal: (url: string) => Promise<boolean>;
+  openSettings: () => void;
+  closeSettingsWindow: () => void;
+  minimizeSettingsWindow: () => void;
+  sendSettingsUpdate: (settings: ThemeSettings) => void;
+  getLatestSettings: () => Promise<ThemeSettings | null>;
+  onSettingsUpdated: (callback: (settings: ThemeSettings) => void) => () => void;
+  getAutoStart: () => Promise<boolean>;
+  setAutoStart: (enabled: boolean) => Promise<boolean>;
+  onToggleFocusRequested: (callback: () => void) => () => void;
   resetPosition: () => void;
   quitApp: () => void;
 }
@@ -165,13 +175,21 @@ export type ThemePresetId =
 
 export type LayoutMode = 'attached' | 'floating';
 
-export type SectionTabId = 'media' | 'calendar' | 'focus' | 'system';
+export type SectionTabId = 'media' | 'calendar' | 'prayer' | 'focus' | 'system';
 
-export type SatelliteId = 'audio' | 'battery' | 'wifi' | 'reminder';
+export type SatelliteId = 'wifi' | 'reminder';
+
+export type StandbyDisplayMode = 'telemetry-ring' | 'chibi-companion';
+
+export type MascotEyeColorMode = 'white' | 'accent' | 'custom';
+
+export type DualToneGlowId =
+  | 'cyan-violet'
+  | 'violet-peach'
+  | 'emerald-cyan'
+  | 'accent-pair';
 
 export interface SatellitePreferences {
-  audio: boolean;
-  battery: boolean;
   wifi: boolean;
   reminder: boolean;
 }
@@ -179,15 +197,25 @@ export interface SatellitePreferences {
 export interface ThemeSettings {
   preset: ThemePresetId;
   layoutMode: LayoutMode;
+  standbyDisplayMode: StandbyDisplayMode;
+  dualToneGlow: DualToneGlowId;
+  auraIntensity: number;
+  mascotEyeMode: MascotEyeColorMode;
+  mascotEyeColor: string;
+  showAvatarHeadset: boolean;
+  autoLyrics: boolean;
+  notchScale: number;
   backgroundColor: string;
   accentColor: string;
   glassOpacity: number;
   glowMode: boolean;
   standbyWidth: number;
-  maxSatellites: 1 | 2 | 3;
+  maxSatellites: 1 | 2;
   satellites: SatellitePreferences;
   prayerEnabled: boolean;
   prayerCity: string;
+  adzanAudioEnabled: boolean;
+  adzanVolume: number;
   windowsNotificationsEnabled: boolean;
   showMiniLyricsInIdle: boolean;
   defaultFocusMode: boolean;

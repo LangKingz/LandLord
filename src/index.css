@@ -15,6 +15,15 @@
     pointer-events: none;
     font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
   }
+
+  html.settings-window,
+  html.settings-window body,
+  html.settings-window #root {
+    background: #09090b !important;
+    overflow: hidden !important;
+    pointer-events: auto !important;
+    color: #f4f4f5;
+  }
 }
 
 /* Custom sleek range slider for Dragonland volume & opacity controls */

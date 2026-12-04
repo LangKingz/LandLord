@@ -29,6 +29,7 @@ export interface InteractiveRegionsPayload {
   satellites: HitRect[];
   settings: HitRect | null;
   isDragging: boolean;
+  scale?: number;
 }
 
 export interface SystemTelemetryPayload {
@@ -175,8 +176,8 @@ const DESKTOP_SHELL_CLASSES = new Set([
   'xaml_windowedpopupclass',
 ]);
 
-const WINDOW_WIDTH = 900;
-const WINDOW_HEIGHT = 760;
+const WINDOW_WIDTH = 1080;
+const WINDOW_HEIGHT = 840;
 const POLL_INTERVAL_MS = 40;
 const SYSTEM_STATS_INTERVAL_MS = 1000;
 const PING_INTERVAL_MS = 5000;
@@ -187,6 +188,8 @@ const SATELLITE_HYSTERESIS_PX = 12;
 const HOVER_COOLDOWN_MS = 250;
 
 let mainWindow: BrowserWindow | null = null;
+let settingsWindow: BrowserWindow | null = null;
+let latestThemeSettings: Record<string, unknown> | null = null;
 let tray: Tray | null = null;
 let pollTimer: NodeJS.Timeout | null = null;
 let statsTimer: NodeJS.Timeout | null = null;
@@ -1444,11 +1447,13 @@ function computeSystemStats(): SystemStatsPayload {
 function getCenteredTopBounds() {
   const primaryDisplay = screen.getPrimaryDisplay();
   const { x, y, width, height } = primaryDisplay.bounds;
+  const winWidth = Math.min(WINDOW_WIDTH, width);
+  const winHeight = Math.min(WINDOW_HEIGHT, height);
   return {
-    x: Math.round(x + width / 2 - WINDOW_WIDTH / 2),
+    x: Math.round(x + width / 2 - winWidth / 2),
     y,
-    width: WINDOW_WIDTH,
-    height: Math.min(WINDOW_HEIGHT, height),
+    width: winWidth,
+    height: winHeight,
     screenWidth: width,
     screenHeight: height,
   };
@@ -1510,7 +1515,12 @@ function evaluateMouseInteraction(
   if (!mainWindow || mainWindow.isDestroyed()) return;
   if (mainWindow.webContents.isLoading()) return;
 
-  const { capsule, satellites, settings, isDragging } = interactiveRegions;
+  const { capsule, satellites, settings, isDragging, scale } = interactiveRegions;
+  const scaleFactor = Math.max(0.85, Math.min(1.35, scale ?? 1.1));
+  const exitHysteresisPx = Math.round(EXIT_HYSTERESIS_PX * scaleFactor);
+  const satelliteHysteresisPx = Math.round(
+    SATELLITE_HYSTERESIS_PX * scaleFactor
+  );
 
   let wantExpand = false;
 
@@ -1521,7 +1531,7 @@ function evaluateMouseInteraction(
       : false;
     wantExpand = inCapsuleStrict || isDragging;
   } else {
-    // Exit check: expand active zone by 24px hysteresis padding to prevent edge flicker
+    // Exit check: expand active zone proportionally by hysteresis padding to prevent edge flicker
     const inCapsuleSafe = capsule
       ? isPointInRect(
           cursor.x,
@@ -1529,7 +1539,7 @@ function evaluateMouseInteraction(
           capsule,
           winBounds.x,
           winBounds.y,
-          EXIT_HYSTERESIS_PX
+          exitHysteresisPx
         )
       : false;
     const inSettingsSafe = settings
@@ -1539,7 +1549,7 @@ function evaluateMouseInteraction(
           settings,
           winBounds.x,
           winBounds.y,
-          EXIT_HYSTERESIS_PX
+          exitHysteresisPx
         )
       : false;
     const inBridgeSafe =
@@ -1551,7 +1561,7 @@ function evaluateMouseInteraction(
             settings,
             winBounds.x,
             winBounds.y,
-            EXIT_HYSTERESIS_PX
+            exitHysteresisPx
           )
         : false;
 
@@ -1585,7 +1595,7 @@ function evaluateMouseInteraction(
     satellites,
     winBounds.x,
     winBounds.y,
-    SATELLITE_HYSTERESIS_PX
+    satelliteHysteresisPx
   );
   lastSatelliteHoverState = lastSatelliteHoverState
     ? inSatellitesSafe
@@ -1867,15 +1877,114 @@ function createTrayIcon() {
   return nativeImage.createFromBitmap(buffer, { width: size, height: size });
 }
 
+function getTrayIconImage() {
+  const candidates = [
+    path.join(__dirname, '../assets/tray-icon.png'),
+    path.join(process.resourcesPath ?? '', 'assets/tray-icon.png'),
+  ];
+  for (const p of candidates) {
+    if (p && fs.existsSync(p)) {
+      const img = nativeImage.createFromPath(p);
+      if (!img.isEmpty()) {
+        return img.resize({ width: 16, height: 16 });
+      }
+    }
+  }
+  return createTrayIcon();
+}
+
+function getWindowIconImage() {
+  const candidates = [
+    path.join(__dirname, '../build/icon.ico'),
+    path.join(__dirname, '../assets/tray-icon.png'),
+  ];
+  for (const p of candidates) {
+    if (p && fs.existsSync(p)) {
+      const img = nativeImage.createFromPath(p);
+      if (!img.isEmpty()) return img;
+    }
+  }
+  return getTrayIconImage();
+}
+
+function getStartupFlagPath() {
+  return path.join(app.getPath('userData'), 'landlord-startup.json');
+}
+
+function markStartupInitialized() {
+  try {
+    fs.writeFileSync(
+      getStartupFlagPath(),
+      JSON.stringify({ initialized: true }),
+      'utf8'
+    );
+  } catch {
+    // Ignore write failures
+  }
+}
+
+function getAutoStartStatus(): boolean {
+  try {
+    const info = app.getLoginItemSettings({
+      path: app.getPath('exe'),
+      args: ['--startup'],
+    });
+    if (info.openAtLogin) return true;
+    return Boolean(app.getLoginItemSettings().openAtLogin);
+  } catch {
+    return false;
+  }
+}
+
+function setAutoStartStatus(enabled: boolean): boolean {
+  try {
+    const openAtLogin = Boolean(enabled);
+    app.setLoginItemSettings({
+      openAtLogin,
+      path: app.getPath('exe'),
+      args: ['--startup'],
+    });
+    markStartupInitialized();
+    return getAutoStartStatus();
+  } catch {
+    return false;
+  }
+}
+
+function ensureFirstRunPackagedAutoStartup() {
+  if (!app.isPackaged || process.platform !== 'win32') return;
+  try {
+    const flagPath = getStartupFlagPath();
+    if (fs.existsSync(flagPath)) return;
+    setAutoStartStatus(true);
+  } catch {
+    // Ignore first-run startup setup errors
+  }
+}
+
 function createTray() {
   if (tray) return;
   try {
-    tray = new Tray(createTrayIcon());
-    tray.setToolTip('Dragonland Notch');
+    tray = new Tray(getTrayIconImage());
+    tray.setToolTip('Landlord');
 
     const contextMenu = Menu.buildFromTemplate([
-      { label: 'Dragonland Notch', enabled: false },
+      { label: 'Landlord', enabled: false },
       { type: 'separator' },
+      {
+        label: 'Buka Settings',
+        click: () => {
+          openSettingsWindow();
+        },
+      },
+      {
+        label: 'Toggle Focus Mode',
+        click: () => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('notch:toggle-focus');
+          }
+        },
+      },
       {
         label: 'Reset Position (Top Center)',
         click: () => {
@@ -1885,8 +1994,9 @@ function createTray() {
           }
         },
       },
+      { type: 'separator' },
       {
-        label: 'Quit Dragonland',
+        label: 'Keluar / Quit',
         click: () => {
           app.quit();
         },
@@ -1907,6 +2017,8 @@ function createWindow() {
     height: bounds.height,
     x: bounds.x,
     y: bounds.y,
+    title: 'Landlord',
+    icon: getWindowIconImage(),
     transparent: true,
     frame: false,
     alwaysOnTop: true,
@@ -1967,6 +2079,61 @@ function createWindow() {
   startPolling();
 }
 
+function openSettingsWindow() {
+  if (settingsWindow && !settingsWindow.isDestroyed()) {
+    if (settingsWindow.isMinimized()) settingsWindow.restore();
+    settingsWindow.show();
+    settingsWindow.focus();
+    return;
+  }
+
+  settingsWindow = new BrowserWindow({
+    width: 720,
+    height: 480,
+    resizable: false,
+    frame: false,
+    center: true,
+    backgroundColor: '#09090B',
+    title: 'Landlord Settings',
+    icon: getWindowIconImage(),
+    show: false,
+    maximizable: false,
+    minimizable: true,
+    skipTaskbar: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
+
+  settingsWindow.once('ready-to-show', () => {
+    if (!settingsWindow || settingsWindow.isDestroyed()) return;
+    settingsWindow.show();
+    settingsWindow.focus();
+  });
+
+  settingsWindow.webContents.on('did-finish-load', () => {
+    if (!settingsWindow || settingsWindow.isDestroyed()) return;
+    if (latestThemeSettings) {
+      settingsWindow.webContents.send('settings:updated', latestThemeSettings);
+    }
+  });
+
+  settingsWindow.on('closed', () => {
+    settingsWindow = null;
+  });
+
+  if (!app.isPackaged) {
+    void settingsWindow.loadURL('http://127.0.0.1:5173/#/settings');
+  } else {
+    void settingsWindow.loadFile(path.join(__dirname, '../dist/index.html'), {
+      hash: 'settings',
+    });
+  }
+}
+
 function registerIpcHandlers() {
   ipcMain.on(
     'update-hit-rects',
@@ -2016,6 +2183,66 @@ function registerIpcHandlers() {
     return false;
   });
 
+  ipcMain.on('settings:open', () => {
+    openSettingsWindow();
+  });
+
+  ipcMain.on('settings:close', () => {
+    if (settingsWindow && !settingsWindow.isDestroyed()) {
+      settingsWindow.close();
+    }
+  });
+
+  ipcMain.on('settings:minimize', () => {
+    if (settingsWindow && !settingsWindow.isDestroyed()) {
+      settingsWindow.minimize();
+    }
+  });
+
+  ipcMain.handle('settings:get-latest', () => {
+    return latestThemeSettings;
+  });
+
+  ipcMain.on(
+    'settings:update',
+    (event, nextSettings: Record<string, unknown>) => {
+      if (!nextSettings || typeof nextSettings !== 'object') return;
+      latestThemeSettings = nextSettings;
+
+      if (
+        mainWindow &&
+        !mainWindow.isDestroyed() &&
+        event.sender.id !== mainWindow.webContents.id
+      ) {
+        mainWindow.webContents.send('settings:updated', nextSettings);
+      }
+
+      if (
+        settingsWindow &&
+        !settingsWindow.isDestroyed() &&
+        event.sender.id !== settingsWindow.webContents.id
+      ) {
+        settingsWindow.webContents.send('settings:updated', nextSettings);
+      }
+    }
+  );
+
+  ipcMain.handle('startup:get', () => {
+    return getAutoStartStatus();
+  });
+
+  ipcMain.handle('startup:set', (_event, enabled: boolean) => {
+    return setAutoStartStatus(enabled);
+  });
+
+  ipcMain.handle('app:get-login-item', () => {
+    return getAutoStartStatus();
+  });
+
+  ipcMain.handle('app:set-login-item', (_event, enabled: boolean) => {
+    return setAutoStartStatus(enabled);
+  });
+
   ipcMain.handle('media:get-state', () => {
     return latestMediaState;
   });
@@ -2053,9 +2280,10 @@ function registerIpcHandlers() {
 
 app.whenReady().then(() => {
   if (process.platform === 'win32') {
-    app.setAppUserModelId('com.dragonland.notch');
+    app.setAppUserModelId('com.langkingz.landlord');
   }
 
+  ensureFirstRunPackagedAutoStartup();
   registerIpcHandlers();
   createWindow();
   createTray();

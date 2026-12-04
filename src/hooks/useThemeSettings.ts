@@ -1,7 +1,10 @@
-import { CSSProperties, useCallback, useEffect, useMemo, useState } from 'react';
+import { CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  DualToneGlowId,
   LayoutMode,
+  MascotEyeColorMode,
   SatelliteId,
+  StandbyDisplayMode,
   ThemePresetId,
   ThemeSettings,
 } from '../types/dragonland';
@@ -11,22 +14,30 @@ const STORAGE_KEY = 'dragonland_theme_settings_v1';
 export const DEFAULT_THEME_SETTINGS: ThemeSettings = {
   preset: 'solid-black',
   layoutMode: 'attached',
+  standbyDisplayMode: 'chibi-companion',
+  dualToneGlow: 'cyan-violet',
+  auraIntensity: 0.3,
+  mascotEyeMode: 'white',
+  mascotEyeColor: '#38BDF8',
+  showAvatarHeadset: false,
+  autoLyrics: false,
+  notchScale: 1.1,
   backgroundColor: '#050507',
   accentColor: '#A78BFA',
   glassOpacity: 0.68,
-  glowMode: false,
-  standbyWidth: 170,
+  glowMode: true,
+  standbyWidth: 196,
   maxSatellites: 2,
   satellites: {
-    audio: true,
-    battery: true,
     wifi: true,
     reminder: true,
   },
   prayerEnabled: false,
   prayerCity: 'Pontianak',
+  adzanAudioEnabled: true,
+  adzanVolume: 0.7,
   windowsNotificationsEnabled: true,
-  showMiniLyricsInIdle: true,
+  showMiniLyricsInIdle: false,
   defaultFocusMode: false,
   autoHideOnBrowse: true,
   autoCheckUpdates: true,
@@ -73,6 +84,17 @@ export const ACCENT_SWATCHES = [
   '#F59E0B',
 ];
 
+export const NOTCH_SCALE_PRESETS = [
+  { id: 'small', label: 'Small', value: 0.9 },
+  { id: 'medium', label: 'Medium', value: 1.1 },
+  { id: 'large', label: 'Large', value: 1.25 },
+] as const;
+
+export function clampNotchScale(scale: number): number {
+  if (!Number.isFinite(scale)) return 1.1;
+  return Math.round(Math.max(0.85, Math.min(1.35, scale)) * 100) / 100;
+}
+
 function normalizeHex(hex: string, fallback: string): string {
   const cleaned = hex.trim();
   if (/^#[0-9a-fA-F]{6}$/.test(cleaned)) return cleaned.toUpperCase();
@@ -105,99 +127,159 @@ function isLightHex(hex: string): boolean {
   return luminance > 0.62;
 }
 
+export function clampAuraIntensity(intensity: number): number {
+  if (!Number.isFinite(intensity)) return 0.3;
+  return Math.round(Math.max(0.15, Math.min(0.65, intensity)) * 100) / 100;
+}
+
+function sanitizeThemeSettings(
+  parsed: Partial<ThemeSettings> | null | undefined
+): ThemeSettings {
+  if (!parsed || typeof parsed !== 'object') return DEFAULT_THEME_SETTINGS;
+
+  const validPresets: ThemePresetId[] = [
+    'solid-black',
+    'dark-slate',
+    'frosted-glassy',
+    'custom',
+  ];
+  const preset: ThemePresetId = validPresets.includes(
+    parsed.preset as ThemePresetId
+  )
+    ? (parsed.preset as ThemePresetId)
+    : DEFAULT_THEME_SETTINGS.preset;
+
+  const layoutMode: LayoutMode =
+    parsed.layoutMode === 'floating' ? 'floating' : 'attached';
+
+  const rawStandbyMode = parsed.standbyDisplayMode as string | undefined;
+  const standbyDisplayMode: StandbyDisplayMode =
+    rawStandbyMode === 'telemetry-ring' || rawStandbyMode === 'mascot-only'
+      ? 'telemetry-ring'
+      : rawStandbyMode === 'chibi-companion' || rawStandbyMode === 'mascot-clock'
+        ? 'chibi-companion'
+        : DEFAULT_THEME_SETTINGS.standbyDisplayMode;
+
+  const validDualTones: DualToneGlowId[] = [
+    'cyan-violet',
+    'violet-peach',
+    'emerald-cyan',
+    'accent-pair',
+  ];
+  const dualToneGlow: DualToneGlowId = validDualTones.includes(
+    parsed.dualToneGlow as DualToneGlowId
+  )
+    ? (parsed.dualToneGlow as DualToneGlowId)
+    : DEFAULT_THEME_SETTINGS.dualToneGlow;
+
+  const validEyeModes: MascotEyeColorMode[] = ['white', 'accent', 'custom'];
+  const mascotEyeMode: MascotEyeColorMode = validEyeModes.includes(
+    parsed.mascotEyeMode as MascotEyeColorMode
+  )
+    ? (parsed.mascotEyeMode as MascotEyeColorMode)
+    : DEFAULT_THEME_SETTINGS.mascotEyeMode;
+
+  const maxSatRaw = Number(parsed.maxSatellites);
+  const maxSatellites: 1 | 2 = maxSatRaw === 1 ? 1 : 2;
+
+  return {
+    preset,
+    layoutMode,
+    standbyDisplayMode,
+    dualToneGlow,
+    auraIntensity:
+      typeof parsed.auraIntensity === 'number' &&
+      Number.isFinite(parsed.auraIntensity)
+        ? clampAuraIntensity(parsed.auraIntensity)
+        : DEFAULT_THEME_SETTINGS.auraIntensity,
+    mascotEyeMode,
+    mascotEyeColor: normalizeHex(
+      parsed.mascotEyeColor ?? DEFAULT_THEME_SETTINGS.mascotEyeColor,
+      DEFAULT_THEME_SETTINGS.mascotEyeColor
+    ),
+    showAvatarHeadset:
+      typeof parsed.showAvatarHeadset === 'boolean'
+        ? parsed.showAvatarHeadset
+        : DEFAULT_THEME_SETTINGS.showAvatarHeadset,
+    autoLyrics:
+      typeof parsed.autoLyrics === 'boolean'
+        ? parsed.autoLyrics
+        : DEFAULT_THEME_SETTINGS.autoLyrics,
+    notchScale:
+      typeof parsed.notchScale === 'number' && Number.isFinite(parsed.notchScale)
+        ? clampNotchScale(parsed.notchScale)
+        : DEFAULT_THEME_SETTINGS.notchScale,
+    backgroundColor: normalizeHex(
+      parsed.backgroundColor ?? DEFAULT_THEME_SETTINGS.backgroundColor,
+      DEFAULT_THEME_SETTINGS.backgroundColor
+    ),
+    accentColor: normalizeHex(
+      parsed.accentColor ?? DEFAULT_THEME_SETTINGS.accentColor,
+      DEFAULT_THEME_SETTINGS.accentColor
+    ),
+    glassOpacity:
+      typeof parsed.glassOpacity === 'number' &&
+      Number.isFinite(parsed.glassOpacity)
+        ? Math.max(0.2, Math.min(0.95, parsed.glassOpacity))
+        : DEFAULT_THEME_SETTINGS.glassOpacity,
+    glowMode:
+      typeof parsed.glowMode === 'boolean'
+        ? parsed.glowMode
+        : DEFAULT_THEME_SETTINGS.glowMode,
+    standbyWidth:
+      typeof parsed.standbyWidth === 'number' &&
+      Number.isFinite(parsed.standbyWidth)
+        ? Math.max(140, Math.min(260, Math.round(parsed.standbyWidth)))
+        : DEFAULT_THEME_SETTINGS.standbyWidth,
+    maxSatellites,
+    satellites: {
+      wifi:
+        typeof parsed.satellites?.wifi === 'boolean'
+          ? parsed.satellites.wifi
+          : DEFAULT_THEME_SETTINGS.satellites.wifi,
+      reminder:
+        typeof parsed.satellites?.reminder === 'boolean'
+          ? parsed.satellites.reminder
+          : DEFAULT_THEME_SETTINGS.satellites.reminder,
+    },
+    prayerEnabled: Boolean(parsed.prayerEnabled),
+    prayerCity:
+      typeof parsed.prayerCity === 'string' && parsed.prayerCity.trim()
+        ? parsed.prayerCity.trim()
+        : DEFAULT_THEME_SETTINGS.prayerCity,
+    adzanAudioEnabled:
+      typeof parsed.adzanAudioEnabled === 'boolean'
+        ? parsed.adzanAudioEnabled
+        : DEFAULT_THEME_SETTINGS.adzanAudioEnabled,
+    adzanVolume:
+      typeof parsed.adzanVolume === 'number' && Number.isFinite(parsed.adzanVolume)
+        ? Math.round(Math.max(0.1, Math.min(1, parsed.adzanVolume)) * 100) / 100
+        : DEFAULT_THEME_SETTINGS.adzanVolume,
+    windowsNotificationsEnabled:
+      typeof parsed.windowsNotificationsEnabled === 'boolean'
+        ? parsed.windowsNotificationsEnabled
+        : DEFAULT_THEME_SETTINGS.windowsNotificationsEnabled,
+    showMiniLyricsInIdle:
+      typeof parsed.showMiniLyricsInIdle === 'boolean'
+        ? parsed.showMiniLyricsInIdle
+        : DEFAULT_THEME_SETTINGS.showMiniLyricsInIdle,
+    defaultFocusMode: Boolean(parsed.defaultFocusMode),
+    autoHideOnBrowse:
+      typeof parsed.autoHideOnBrowse === 'boolean'
+        ? parsed.autoHideOnBrowse
+        : DEFAULT_THEME_SETTINGS.autoHideOnBrowse,
+    autoCheckUpdates:
+      typeof parsed.autoCheckUpdates === 'boolean'
+        ? parsed.autoCheckUpdates
+        : DEFAULT_THEME_SETTINGS.autoCheckUpdates,
+  };
+}
+
 function loadInitialSettings(): ThemeSettings {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return DEFAULT_THEME_SETTINGS;
-    const parsed = JSON.parse(raw) as Partial<ThemeSettings>;
-
-    const validPresets: ThemePresetId[] = [
-      'solid-black',
-      'dark-slate',
-      'frosted-glassy',
-      'custom',
-    ];
-    const preset: ThemePresetId = validPresets.includes(
-      parsed.preset as ThemePresetId
-    )
-      ? (parsed.preset as ThemePresetId)
-      : DEFAULT_THEME_SETTINGS.preset;
-
-    const layoutMode: LayoutMode =
-      parsed.layoutMode === 'floating' ? 'floating' : 'attached';
-
-    return {
-      preset,
-      layoutMode,
-      backgroundColor: normalizeHex(
-        parsed.backgroundColor ?? DEFAULT_THEME_SETTINGS.backgroundColor,
-        DEFAULT_THEME_SETTINGS.backgroundColor
-      ),
-      accentColor: normalizeHex(
-        parsed.accentColor ?? DEFAULT_THEME_SETTINGS.accentColor,
-        DEFAULT_THEME_SETTINGS.accentColor
-      ),
-      glassOpacity:
-        typeof parsed.glassOpacity === 'number' &&
-        Number.isFinite(parsed.glassOpacity)
-          ? Math.max(0.2, Math.min(0.95, parsed.glassOpacity))
-          : DEFAULT_THEME_SETTINGS.glassOpacity,
-      glowMode:
-        typeof parsed.glowMode === 'boolean'
-          ? parsed.glowMode
-          : DEFAULT_THEME_SETTINGS.glowMode,
-      standbyWidth:
-        typeof parsed.standbyWidth === 'number' &&
-        Number.isFinite(parsed.standbyWidth)
-          ? Math.max(140, Math.min(260, Math.round(parsed.standbyWidth)))
-          : DEFAULT_THEME_SETTINGS.standbyWidth,
-      maxSatellites:
-        parsed.maxSatellites === 1 ||
-        parsed.maxSatellites === 2 ||
-        parsed.maxSatellites === 3
-          ? parsed.maxSatellites
-          : DEFAULT_THEME_SETTINGS.maxSatellites,
-      satellites: {
-        audio:
-          typeof parsed.satellites?.audio === 'boolean'
-            ? parsed.satellites.audio
-            : DEFAULT_THEME_SETTINGS.satellites.audio,
-        battery:
-          typeof parsed.satellites?.battery === 'boolean'
-            ? parsed.satellites.battery
-            : DEFAULT_THEME_SETTINGS.satellites.battery,
-        wifi:
-          typeof parsed.satellites?.wifi === 'boolean'
-            ? parsed.satellites.wifi
-            : DEFAULT_THEME_SETTINGS.satellites.wifi,
-        reminder:
-          typeof parsed.satellites?.reminder === 'boolean'
-            ? parsed.satellites.reminder
-            : DEFAULT_THEME_SETTINGS.satellites.reminder,
-      },
-      prayerEnabled: Boolean(parsed.prayerEnabled),
-      prayerCity:
-        typeof parsed.prayerCity === 'string' && parsed.prayerCity.trim()
-          ? parsed.prayerCity.trim()
-          : DEFAULT_THEME_SETTINGS.prayerCity,
-      windowsNotificationsEnabled:
-        typeof parsed.windowsNotificationsEnabled === 'boolean'
-          ? parsed.windowsNotificationsEnabled
-          : DEFAULT_THEME_SETTINGS.windowsNotificationsEnabled,
-      showMiniLyricsInIdle:
-        typeof parsed.showMiniLyricsInIdle === 'boolean'
-          ? parsed.showMiniLyricsInIdle
-          : DEFAULT_THEME_SETTINGS.showMiniLyricsInIdle,
-      defaultFocusMode: Boolean(parsed.defaultFocusMode),
-      autoHideOnBrowse:
-        typeof parsed.autoHideOnBrowse === 'boolean'
-          ? parsed.autoHideOnBrowse
-          : DEFAULT_THEME_SETTINGS.autoHideOnBrowse,
-      autoCheckUpdates:
-        typeof parsed.autoCheckUpdates === 'boolean'
-          ? parsed.autoCheckUpdates
-          : DEFAULT_THEME_SETTINGS.autoCheckUpdates,
-    };
+    return sanitizeThemeSettings(JSON.parse(raw) as Partial<ThemeSettings>);
   } catch {
     return DEFAULT_THEME_SETTINGS;
   }
@@ -205,14 +287,65 @@ function loadInitialSettings(): ThemeSettings {
 
 export function useThemeSettings() {
   const [settings, setSettings] = useState<ThemeSettings>(loadInitialSettings);
+  const skipIpcBroadcastRef = useRef(false);
+  const hasMountedRef = useRef(false);
 
+  // Sync localStorage & broadcast real-time IPC updates to other Electron windows
   useEffect(() => {
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
     } catch {
       // Ignore storage quota or private mode issues
     }
+
+    if (!hasMountedRef.current) {
+      hasMountedRef.current = true;
+      window.dragonland?.sendSettingsUpdate(settings);
+      return;
+    }
+
+    if (skipIpcBroadcastRef.current) {
+      skipIpcBroadcastRef.current = false;
+      return;
+    }
+
+    window.dragonland?.sendSettingsUpdate(settings);
   }, [settings]);
+
+  // Listen for settings changes made in the other Electron window (SettingsWindow <-> NotchWindow)
+  useEffect(() => {
+    if (!window.dragonland) return;
+
+    void window.dragonland.getLatestSettings().then((remote) => {
+      if (!remote) return;
+      skipIpcBroadcastRef.current = true;
+      setSettings(sanitizeThemeSettings(remote));
+    });
+
+    const unsub = window.dragonland.onSettingsUpdated((incoming) => {
+      skipIpcBroadcastRef.current = true;
+      setSettings(sanitizeThemeSettings(incoming));
+    });
+
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === STORAGE_KEY && e.newValue) {
+        try {
+          skipIpcBroadcastRef.current = true;
+          setSettings(
+            sanitizeThemeSettings(JSON.parse(e.newValue) as Partial<ThemeSettings>)
+          );
+        } catch {
+          // Ignore malformed storage event
+        }
+      }
+    };
+    window.addEventListener('storage', onStorage);
+
+    return () => {
+      unsub();
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
 
   const selectPreset = useCallback((preset: ThemePresetId) => {
     setSettings((prev) => {
@@ -233,6 +366,66 @@ export function useThemeSettings() {
     setSettings((prev) => ({
       ...prev,
       layoutMode,
+    }));
+  }, []);
+
+  const setStandbyDisplayMode = useCallback(
+    (standbyDisplayMode: StandbyDisplayMode) => {
+      setSettings((prev) => ({
+        ...prev,
+        standbyDisplayMode,
+      }));
+    },
+    []
+  );
+
+  const setAuraIntensity = useCallback((auraIntensity: number) => {
+    setSettings((prev) => ({
+      ...prev,
+      auraIntensity: clampAuraIntensity(auraIntensity),
+    }));
+  }, []);
+
+  const setMascotEyeMode = useCallback((mascotEyeMode: MascotEyeColorMode) => {
+    setSettings((prev) => ({
+      ...prev,
+      mascotEyeMode,
+    }));
+  }, []);
+
+  const setMascotEyeColor = useCallback((mascotEyeColor: string) => {
+    setSettings((prev) => ({
+      ...prev,
+      mascotEyeMode: 'custom',
+      mascotEyeColor: normalizeHex(mascotEyeColor, '#FFFFFF'),
+    }));
+  }, []);
+
+  const setDualToneGlow = useCallback((dualToneGlow: DualToneGlowId) => {
+    setSettings((prev) => ({
+      ...prev,
+      dualToneGlow,
+    }));
+  }, []);
+
+  const setShowAvatarHeadset = useCallback((showAvatarHeadset: boolean) => {
+    setSettings((prev) => ({
+      ...prev,
+      showAvatarHeadset,
+    }));
+  }, []);
+
+  const setAutoLyrics = useCallback((autoLyrics: boolean) => {
+    setSettings((prev) => ({
+      ...prev,
+      autoLyrics,
+    }));
+  }, []);
+
+  const setNotchScale = useCallback((notchScale: number) => {
+    setSettings((prev) => ({
+      ...prev,
+      notchScale: clampNotchScale(notchScale),
     }));
   }, []);
 
@@ -272,7 +465,7 @@ export function useThemeSettings() {
     }));
   }, []);
 
-  const setMaxSatellites = useCallback((maxSatellites: 1 | 2 | 3) => {
+  const setMaxSatellites = useCallback((maxSatellites: 1 | 2) => {
     setSettings((prev) => ({
       ...prev,
       maxSatellites,
@@ -303,6 +496,21 @@ export function useThemeSettings() {
     setSettings((prev) => ({
       ...prev,
       prayerCity: prayerCity.trim() || 'Pontianak',
+    }));
+  }, []);
+
+  const setAdzanAudioEnabled = useCallback((adzanAudioEnabled: boolean) => {
+    setSettings((prev) => ({
+      ...prev,
+      adzanAudioEnabled,
+    }));
+  }, []);
+
+  const setAdzanVolume = useCallback((adzanVolume: number) => {
+    setSettings((prev) => ({
+      ...prev,
+      adzanVolume:
+        Math.round(Math.max(0.1, Math.min(1, adzanVolume)) * 100) / 100,
     }));
   }, []);
 
@@ -376,20 +584,47 @@ export function useThemeSettings() {
         ? 'rgba(15, 23, 42, 0.12)'
         : 'rgba(255, 255, 255, 0.08)';
 
-    const borderColor = settings.glowMode
-      ? hexToRgba(accent, 0.42)
-      : baseBorderColor;
+    const borderColor = baseBorderColor;
+
+    const accentPairRight =
+      accent.toUpperCase() === '#38BDF8' ? '#8B5CF6' : '#38BDF8';
+
+    const mascotEyeColor =
+      settings.mascotEyeMode === 'accent'
+        ? accent
+        : settings.mascotEyeMode === 'custom'
+          ? normalizeHex(settings.mascotEyeColor, '#FFFFFF')
+          : '#FFFFFF';
+
+    const auraColors = !settings.glowMode
+      ? null
+      : settings.dualToneGlow === 'violet-peach'
+        ? {
+            left: 'rgba(139, 92, 246, 0.55)',
+            right: 'rgba(255, 138, 118, 0.55)',
+          }
+        : settings.dualToneGlow === 'emerald-cyan'
+          ? {
+              left: 'rgba(16, 185, 129, 0.52)',
+              right: 'rgba(56, 189, 248, 0.52)',
+            }
+          : settings.dualToneGlow === 'accent-pair'
+            ? {
+                left: hexToRgba(accent, 0.56),
+                right:
+                  accentPairRight === '#8B5CF6'
+                    ? 'rgba(139, 92, 246, 0.50)'
+                    : 'rgba(56, 189, 248, 0.50)',
+              }
+            : {
+                left: 'rgba(56, 189, 248, 0.55)',
+                right: 'rgba(139, 92, 246, 0.55)',
+              };
 
     const notchStyle: CSSProperties = {
       backgroundColor: background,
       border: isFloating ? `1px solid ${borderColor}` : undefined,
-      boxShadow: settings.glowMode
-        ? isFloating
-          ? `0 10px 28px rgba(0, 0, 0, 0.6), 0 0 18px ${hexToRgba(accent, 0.28)}`
-          : `0 6px 20px -4px ${hexToRgba(accent, 0.34)}`
-        : isFloating
-          ? '0 10px 30px rgba(0, 0, 0, 0.6)'
-          : 'none',
+      boxShadow: isFloating ? '0 10px 26px rgba(0, 0, 0, 0.58)' : 'none',
       ['--accent-color' as string]: accent,
     };
 
@@ -403,7 +638,7 @@ export function useThemeSettings() {
         : resolvedBgHex,
       border: `1px solid ${borderColor}`,
       boxShadow: settings.glowMode
-        ? `0 14px 36px rgba(0, 0, 0, 0.65), 0 0 22px ${hexToRgba(accent, 0.18)}`
+        ? `0 16px 38px rgba(0, 0, 0, 0.65), 0 0 24px -6px ${hexToRgba(accent, 0.25)}`
         : '0 14px 36px rgba(0, 0, 0, 0.65)',
       ['--accent-color' as string]: accent,
     };
@@ -413,6 +648,9 @@ export function useThemeSettings() {
       isFloating,
       isLightSurface,
       glowMode: settings.glowMode,
+      auraColors,
+      auraIntensity: settings.auraIntensity,
+      mascotEyeColor,
       resolvedBgHex,
       background,
       borderColor,
@@ -427,6 +665,14 @@ export function useThemeSettings() {
     computed,
     selectPreset,
     setLayoutMode,
+    setStandbyDisplayMode,
+    setDualToneGlow,
+    setAuraIntensity,
+    setMascotEyeMode,
+    setMascotEyeColor,
+    setShowAvatarHeadset,
+    setAutoLyrics,
+    setNotchScale,
     setBackgroundColor,
     setAccentColor,
     setGlassOpacity,
@@ -436,6 +682,8 @@ export function useThemeSettings() {
     setSatelliteEnabled,
     setPrayerEnabled,
     setPrayerCity,
+    setAdzanAudioEnabled,
+    setAdzanVolume,
     setWindowsNotificationsEnabled,
     setShowMiniLyricsInIdle,
     setDefaultFocusMode,
