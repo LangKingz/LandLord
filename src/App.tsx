@@ -13,6 +13,7 @@ import {
   ClipboardList,
   Cpu,
   FolderOpen,
+  Languages,
   Moon,
   MoonStar,
   Music,
@@ -40,6 +41,7 @@ import { PrayerSection } from './components/PrayerSection';
 import { SatellitePill } from './components/SatellitePills';
 import { ShelfSection } from './components/ShelfSection';
 import { SystemSection } from './components/SystemSection';
+import { TranslateSection } from './components/TranslateSection';
 import {
   AudioWaveformBars,
   CircularBatteryRing,
@@ -59,6 +61,7 @@ import { useWindowsMedia } from './hooks/useWindowsMedia';
 import {
   ClipboardHistoryItem,
   HitRect,
+  InstantTranslateEvent,
   SatelliteId,
   SectionTabId,
   ShelfFileItem,
@@ -94,6 +97,7 @@ const SECTION_TABS: Array<{
   { id: 'media', label: 'Media & Lyrics', Icon: Music },
   { id: 'shelf', label: 'File Shelf', Icon: FolderOpen },
   { id: 'clipboard', label: 'Clipboard', Icon: ClipboardList },
+  { id: 'translate', label: 'Translate', Icon: Languages },
   { id: 'calendar', label: 'Kalender', Icon: CalendarDays },
   { id: 'prayer', label: 'Sholat', Icon: MoonStar },
   { id: 'focus', label: 'Pomodoro & To-Do', Icon: Timer },
@@ -148,7 +152,8 @@ function sameRect(a: HitRect | null, b: HitRect | null): boolean {
 
 export function App() {
   const { cursor, idleSeconds } = useCursorTracking();
-  const { settings, computed } = useThemeSettings();
+  const { settings, computed, setModuleEnabled, setTranslateTargetLang } =
+    useThemeSettings();
 
   const [now, setNow] = useState(() => new Date());
   const agenda = useAgendaReminders(now);
@@ -171,6 +176,8 @@ export function App() {
   const [clipboardItems, setClipboardItems] = useState<ClipboardHistoryItem[]>([]);
   const [shelfFiles, setShelfFiles] = useState<ShelfFileItem[]>([]);
   const [isExternalFileDragging, setIsExternalFileDragging] = useState(false);
+  const [instantTranslateEvent, setInstantTranslateEvent] =
+    useState<InstantTranslateEvent | null>(null);
   const [hoveredDockId, setHoveredDockId] = useState<string | null>(null);
   const dragDepthRef = useRef(0);
   const [mediaAuroraColors, setMediaAuroraColors] = useState<{
@@ -219,6 +226,8 @@ export function App() {
   isPinnedRef.current = isPinned;
 
   const isExpanded = isHovered || isPinned || isExternalFileDragging;
+  const isExpandedRef = useRef(isExpanded);
+  isExpandedRef.current = isExpanded;
   const isFloating = computed.isFloating;
   const effectiveMuted = sysVolume.isMuted || sysVolume.level === 0;
   const clockLabel = formatDigitalClock(now);
@@ -560,14 +569,32 @@ export function App() {
         return next;
       });
     });
+    const unsubToggleNotch = api?.onToggleNotchRequested(() => {
+      if (isExpandedRef.current) {
+        setIsPinned(false);
+        setIsHovered(false);
+      } else {
+        setIsFocusMode(false);
+        setIsPinned(true);
+      }
+    });
+    const unsubInstantTranslate = api?.onInstantTranslate((payload) => {
+      setModuleEnabled('translate', true);
+      setInstantTranslateEvent(payload);
+      setActiveTab('translate');
+      setIsFocusMode(false);
+      setIsPinned(true);
+    });
 
     return () => {
       unsubAudio();
       unsubClip?.();
       unsubTrayFocus?.();
+      unsubToggleNotch?.();
+      unsubInstantTranslate?.();
       adzanPlayer.stop();
     };
-  }, []);
+  }, [setModuleEnabled]);
 
   const visibleTabs = useMemo(
     () => SECTION_TABS.filter((tab) => settings.modules[tab.id]),
@@ -792,9 +819,11 @@ export function App() {
     ? 340
     : activeTab === 'media'
       ? Math.max(showLyrics ? 492 : 340, baseDockFitWidth)
-      : activeTab === 'focus'
-        ? Math.max(372, baseDockFitWidth)
-        : baseDockFitWidth;
+      : activeTab === 'translate'
+        ? Math.max(388, baseDockFitWidth)
+        : activeTab === 'focus'
+          ? Math.max(372, baseDockFitWidth)
+          : baseDockFitWidth;
 
   const isChibiCompanionStandby =
     settings.standbyDisplayMode === 'chibi-companion';
@@ -1817,6 +1846,25 @@ export function App() {
                             );
                           }}
                           onClearAll={() => setShelfFiles([])}
+                        />
+                      </motion.div>
+                    )}
+
+                    {activeTab === 'translate' && settings.modules.translate && (
+                      <motion.div
+                        key="tab-translate"
+                        initial={{ opacity: 0 }}
+                        animate={{ opacity: 1 }}
+                        exit={{ opacity: 0 }}
+                        transition={{ duration: 0.14 }}
+                        className="w-full"
+                      >
+                        <TranslateSection
+                          targetLang={settings.translateTargetLang}
+                          instantEvent={instantTranslateEvent}
+                          accentColor={computed.accent}
+                          isLightSurface={computed.isLightSurface}
+                          onChangeTargetLang={setTranslateTargetLang}
                         />
                       </motion.div>
                     )}

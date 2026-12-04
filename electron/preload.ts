@@ -419,6 +419,67 @@ const dragonlandApi = {
     };
   },
 
+  onToggleNotchRequested: (callback: () => void): (() => void) => {
+    const listener = () => {
+      callback();
+    };
+    ipcRenderer.on('notch:toggle-expand', listener);
+    return () => {
+      ipcRenderer.removeListener('notch:toggle-expand', listener);
+    };
+  },
+
+  onInstantTranslate: (
+    callback: (payload: { id: number; text: string }) => void
+  ): (() => void) => {
+    const listener = (
+      _event: IpcRendererEvent,
+      payload: { id: number; text: string }
+    ) => {
+      callback(payload);
+    };
+    ipcRenderer.on('translate:instant-text', listener);
+    return () => {
+      ipcRenderer.removeListener('translate:instant-text', listener);
+    };
+  },
+
+  updateGlobalShortcuts: (
+    shortcuts: Record<string, string>
+  ): Promise<
+    Array<{ action: string; accelerator: string; ok: boolean; error?: string }>
+  > => {
+    return ipcRenderer.invoke('shortcuts:update', shortcuts);
+  },
+
+  getShortcutStatuses: (): Promise<
+    Array<{ action: string; accelerator: string; ok: boolean; error?: string }>
+  > => {
+    return ipcRenderer.invoke('shortcuts:get-status');
+  },
+
+  getDisplays: (): Promise<unknown> => {
+    return ipcRenderer.invoke('displays:get');
+  },
+
+  setTargetDisplay: (displayId: number | null): Promise<unknown> => {
+    return ipcRenderer.invoke('displays:set-target', displayId);
+  },
+
+  onDisplaysUpdated: (callback: (payload: unknown) => void): (() => void) => {
+    const listener = (_event: IpcRendererEvent, payload: unknown) => {
+      callback(payload);
+    };
+    ipcRenderer.on('displays:updated', listener);
+    return () => {
+      ipcRenderer.removeListener('displays:updated', listener);
+    };
+  },
+
+  translateText: (text: string, targetLang: string): Promise<unknown> => {
+    return ipcRenderer.invoke('translate:text', text, targetLang);
+  },
+
   resetPosition: (): void => {
     ipcRenderer.send('reset-position');
   },

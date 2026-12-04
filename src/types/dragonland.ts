@@ -134,6 +134,52 @@ export interface ShelfFileItem {
   iconDataUrl: string;
 }
 
+export type ShortcutActionId =
+  | 'toggleNotch'
+  | 'instantTranslate'
+  | 'toggleFocus';
+
+export type ShortcutConfig = Record<ShortcutActionId, string>;
+
+export interface ShortcutStatusItem {
+  action: ShortcutActionId;
+  accelerator: string;
+  ok: boolean;
+  error?: string;
+}
+
+export interface DisplayOption {
+  id: number;
+  label: string;
+  isPrimary: boolean;
+  bounds: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  };
+}
+
+export interface DisplaysPayload {
+  displays: DisplayOption[];
+  targetDisplayId: number | null;
+}
+
+export type TranslateLanguageCode = 'id' | 'en' | 'ja' | 'ko' | 'ar';
+
+export interface TranslateResult {
+  ok: boolean;
+  translatedText: string;
+  detectedLang: string;
+  targetLang: TranslateLanguageCode;
+  error?: string;
+}
+
+export interface InstantTranslateEvent {
+  id: number;
+  text: string;
+}
+
 export interface DragonlandBridge extends ElectronMediaAPI {
   updateHitRects: (payload: InteractiveRegionsPayload) => void;
   onUiHoverChanged: (callback: (isHovering: boolean) => void) => () => void;
@@ -183,6 +229,23 @@ export interface DragonlandBridge extends ElectronMediaAPI {
   getAutoStart: () => Promise<boolean>;
   setAutoStart: (enabled: boolean) => Promise<boolean>;
   onToggleFocusRequested: (callback: () => void) => () => void;
+  onToggleNotchRequested: (callback: () => void) => () => void;
+  onInstantTranslate: (
+    callback: (payload: InstantTranslateEvent) => void
+  ) => () => void;
+  updateGlobalShortcuts: (
+    shortcuts: ShortcutConfig
+  ) => Promise<ShortcutStatusItem[]>;
+  getShortcutStatuses: () => Promise<ShortcutStatusItem[]>;
+  getDisplays: () => Promise<DisplaysPayload>;
+  setTargetDisplay: (displayId: number | null) => Promise<DisplaysPayload>;
+  onDisplaysUpdated: (
+    callback: (payload: DisplaysPayload) => void
+  ) => () => void;
+  translateText: (
+    text: string,
+    targetLang: TranslateLanguageCode
+  ) => Promise<TranslateResult>;
   resetPosition: () => void;
   quitApp: () => void;
 }
@@ -222,7 +285,8 @@ export type SectionTabId =
   | 'clipboard'
   | 'notes'
   | 'controls'
-  | 'shelf';
+  | 'shelf'
+  | 'translate';
 
 export type ModuleId = SectionTabId;
 
@@ -236,6 +300,7 @@ export interface ModulesPreferences {
   notes: boolean;
   controls: boolean;
   shelf: boolean;
+  translate: boolean;
 }
 
 export type AdzanPresetId = 'mishary' | 'makkah' | 'local' | 'custom';
@@ -301,6 +366,9 @@ export interface ThemeSettings {
   autoHidePresets: Record<AutoHidePresetAppId, boolean>;
   autoHideCustomApps: string[];
   autoCheckUpdates: boolean;
+  shortcuts: ShortcutConfig;
+  targetDisplayId: number | null;
+  translateTargetLang: TranslateLanguageCode;
 }
 
 export interface PrayerEntry {

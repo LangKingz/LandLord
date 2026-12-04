@@ -11,8 +11,11 @@ import {
   FileAudio,
   FolderOpen,
   Ghost,
+  Keyboard,
+  Languages,
   LayoutTemplate,
   Minus,
+  Monitor,
   MoonStar,
   Music,
   Palette,
@@ -31,10 +34,12 @@ import {
   X,
 } from 'lucide-react';
 import { DragonBotAvatar } from './components/DragonBotAvatar';
+import { KeybindRecorder } from './components/KeybindRecorder';
 import { ADZAN_PRESET_OPTIONS, adzanPlayer } from './utils/adzanAudio';
 import {
   ACCENT_SWATCHES,
   AUTO_HIDE_PRESET_APPS,
+  DEFAULT_SHORTCUTS,
   NOTCH_SCALE_PRESETS,
   THEME_PRESETS,
   useThemeSettings,
@@ -42,10 +47,13 @@ import {
 import {
   AppUpdateInfo,
   AutoHideMode,
+  DisplayOption,
   DualToneGlowId,
   MascotEyeColorMode,
   ModuleId,
   SatelliteId,
+  ShortcutActionId,
+  ShortcutStatusItem,
 } from './types/dragonland';
 
 type SettingsTabId =
@@ -128,6 +136,12 @@ const MODULE_CONTROLS: Array<{
     Icon: FolderOpen,
   },
   {
+    id: 'translate',
+    label: 'Quick Translate',
+    desc: 'Terjemahan instan multi-bahasa (ID, EN, JA, KO, AR) gratis tanpa API Key',
+    Icon: Languages,
+  },
+  {
     id: 'calendar',
     label: 'Kalender & Agenda',
     desc: 'Kalender mingguan mini dan pengingat agenda terjadwal',
@@ -207,6 +221,9 @@ export function SettingsApp() {
     addAutoHideCustomApp,
     removeAutoHideCustomApp,
     setAutoCheckUpdates,
+    setShortcut,
+    resetShortcuts,
+    setTargetDisplayId,
     resetTheme,
   } = useThemeSettings();
 
@@ -217,6 +234,10 @@ export function SettingsApp() {
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
   const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
   const [autoStartEnabled, setAutoStartEnabled] = useState(false);
+  const [displays, setDisplays] = useState<DisplayOption[]>([]);
+  const [shortcutStatuses, setShortcutStatuses] = useState<
+    ShortcutStatusItem[]
+  >([]);
   const [isTestingAdzan, setIsTestingAdzan] = useState(false);
   const [previewMusicPlaying, setPreviewMusicPlaying] = useState(true);
   const [previewSleeping, setPreviewSleeping] = useState(false);
@@ -231,9 +252,20 @@ export function SettingsApp() {
   }, [settings.prayerCity]);
 
   useEffect(() => {
-    if (!window.dragonland) return;
-    void window.dragonland.getAppVersion().then(setAppVersion);
-    void window.dragonland.getAutoStart().then(setAutoStartEnabled);
+    const api = window.dragonland;
+    if (!api) return;
+    void api.getAppVersion().then(setAppVersion);
+    void api.getAutoStart().then(setAutoStartEnabled);
+    void api.getShortcutStatuses().then((list) => {
+      if (Array.isArray(list)) setShortcutStatuses(list);
+    });
+    void api.getDisplays().then((payload) => {
+      if (payload?.displays) setDisplays(payload.displays);
+    });
+    const unsubDisplays = api.onDisplaysUpdated((payload) => {
+      if (payload?.displays) setDisplays(payload.displays);
+    });
+    return unsubDisplays;
   }, []);
 
   useEffect(() => {
@@ -272,6 +304,44 @@ export function SettingsApp() {
     const picked = await window.dragonland?.pickAdzanAudioFile();
     if (picked) {
       setAdzanCustomFile(picked.path, picked.name);
+    }
+  };
+
+  const handleTargetDisplayChange = async (rawVal: string) => {
+    const nextId = rawVal === 'primary' ? null : Number(rawVal);
+    setTargetDisplayId(
+      typeof nextId === 'number' && Number.isFinite(nextId) ? nextId : null
+    );
+    const updated = await window.dragonland?.setTargetDisplay(
+      typeof nextId === 'number' && Number.isFinite(nextId) ? nextId : null
+    );
+    if (updated?.displays) {
+      setDisplays(updated.displays);
+    }
+  };
+
+  const handleShortcutRecorded = async (
+    action: ShortcutActionId,
+    accelerator: string
+  ) => {
+    setShortcut(action, accelerator);
+    const nextConfig = {
+      ...settings.shortcuts,
+      [action]: accelerator,
+    };
+    const statuses = await window.dragonland?.updateGlobalShortcuts(nextConfig);
+    if (Array.isArray(statuses)) {
+      setShortcutStatuses(statuses);
+    }
+  };
+
+  const handleResetShortcuts = async () => {
+    resetShortcuts();
+    const statuses = await window.dragonland?.updateGlobalShortcuts({
+      ...DEFAULT_SHORTCUTS,
+    });
+    if (Array.isArray(statuses)) {
+      setShortcutStatuses(statuses);
     }
   };
 
@@ -577,6 +647,110 @@ export function SettingsApp() {
                       <span>Lebar</span>
                     </div>
                   </div>
+                </div>
+              </div>
+
+              {/* Target Display (Multi-Monitor) */}
+              <div className="rounded-xl border border-white/[0.08] bg-white/[0.025] p-3.5 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <Monitor
+                    strokeWidth={1.75}
+                    className="w-4 h-4 shrink-0"
+                    style={{ color: accent }}
+                  />
+                  <div className="min-w-0">
+                    <span className="block text-[11px] font-medium text-zinc-100">
+                      Target Display (Multi-Monitor)
+                    </span>
+                    <span className="block text-[9.5px] text-zinc-500 truncate">
+                      Pilih monitor tempat notch Landlord ditampilkan di tepi atas layar.
+                    </span>
+                  </div>
+                </div>
+
+                <select
+                  aria-label="Target Display"
+                  value={
+                    settings.targetDisplayId === null
+                      ? 'primary'
+                      : String(settings.targetDisplayId)
+                  }
+                  onChange={(e) => void handleTargetDisplayChange(e.target.value)}
+                  className="bg-[#121216] border border-white/12 rounded-lg px-2.5 py-1.5 text-[10.5px] text-zinc-100 outline-none focus:border-white/30 cursor-pointer shrink-0 max-w-[225px]"
+                >
+                  <option value="primary">Primary Display (Otomatis)</option>
+                  {displays.map((d) => (
+                    <option key={d.id} value={String(d.id)}>
+                      {d.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Global Keyboard Shortcuts */}
+              <div className="rounded-xl border border-white/[0.08] bg-white/[0.025] p-3.5 space-y-2">
+                <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-white/[0.07]">
+                  <div className="flex items-center gap-2">
+                    <Keyboard
+                      strokeWidth={1.75}
+                      className="w-3.5 h-3.5 shrink-0"
+                      style={{ color: accent }}
+                    />
+                    <div>
+                      <span className="block text-[11px] font-medium text-zinc-100">
+                        Global Keyboard Shortcuts
+                      </span>
+                      <span className="block text-[9.5px] text-zinc-500">
+                        Klik kotak shortcut lalu tekan kombinasi tombol baru untuk merekam.
+                      </span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleResetShortcuts()}
+                    className="px-2 py-1 rounded-md border border-white/10 bg-white/[0.04] hover:bg-white/[0.08] text-[9.5px] font-medium text-zinc-300 cursor-pointer shrink-0 transition-colors"
+                  >
+                    Reset Default
+                  </button>
+                </div>
+
+                <div className="divide-y divide-white/[0.05]">
+                  <KeybindRecorder
+                    label="Toggle Notch (Buka/Tutup Kapsul)"
+                    description="Buka atau tutup tampilan expanded notch dari aplikasi mana pun"
+                    value={settings.shortcuts.toggleNotch}
+                    status={shortcutStatuses.find(
+                      (s) => s.action === 'toggleNotch'
+                    )}
+                    accentColor={accent}
+                    onChange={(acc) =>
+                      void handleShortcutRecorded('toggleNotch', acc)
+                    }
+                  />
+                  <KeybindRecorder
+                    label="Instant Translate Teks Terpilih"
+                    description="Salin teks yang sedang diblok & langsung terjemahkan di notch"
+                    value={settings.shortcuts.instantTranslate}
+                    status={shortcutStatuses.find(
+                      (s) => s.action === 'instantTranslate'
+                    )}
+                    accentColor={accent}
+                    onChange={(acc) =>
+                      void handleShortcutRecorded('instantTranslate', acc)
+                    }
+                  />
+                  <KeybindRecorder
+                    label="Toggle Focus / Stealth Mode"
+                    description="Masuk atau keluar dari Focus Mode kapsul ramping"
+                    value={settings.shortcuts.toggleFocus}
+                    status={shortcutStatuses.find(
+                      (s) => s.action === 'toggleFocus'
+                    )}
+                    accentColor={accent}
+                    onChange={(acc) =>
+                      void handleShortcutRecorded('toggleFocus', acc)
+                    }
+                  />
                 </div>
               </div>
 

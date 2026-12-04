@@ -3,6 +3,7 @@ import {
   BrowserWindow,
   clipboard,
   dialog,
+  globalShortcut,
   ipcMain,
   Menu,
   nativeImage,
@@ -138,6 +139,32 @@ export interface ShelfFileItem {
   iconDataUrl: string;
 }
 
+export type ShortcutActionId =
+  | 'toggleNotch'
+  | 'instantTranslate'
+  | 'toggleFocus';
+
+export type ShortcutConfig = Record<ShortcutActionId, string>;
+
+export interface ShortcutStatusItem {
+  action: ShortcutActionId;
+  accelerator: string;
+  ok: boolean;
+  error?: string;
+}
+
+export interface DisplayOption {
+  id: number;
+  label: string;
+  isPrimary: boolean;
+  bounds: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  };
+}
+
 const EMPTY_MEDIA_STATE: WindowsMediaState = {
   hasActiveSession: false,
   title: '',
@@ -266,7 +293,17 @@ let clipboardTimer: NodeJS.Timeout | null = null;
 
 let clipboardHistory: ClipboardHistoryItem[] = [];
 let lastPolledClipboardText = '';
+let suppressClipboardPollUntil = 0;
 let latestBrightnessState: BrightnessState = { supported: false, level: 100 };
+
+let configuredTargetDisplayId: number | null = null;
+let configuredShortcuts: ShortcutConfig = {
+  toggleNotch: 'Alt+Space',
+  instantTranslate: 'Alt+T',
+  toggleFocus: 'Alt+F',
+};
+let shortcutStatuses: ShortcutStatusItem[] = [];
+let instantTranslateSeq = 0;
 
 let wlanHydrated = false;
 let lastWlanConnected = false;
@@ -423,6 +460,7 @@ namespace DragonlandNative {
         [DllImport("user32.dll")] static extern IntPtr GetShellWindow();
         [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
         [DllImport("user32.dll", CharSet = CharSet.Auto)] static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);
+        [DllImport("user32.dll")] static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
 
         [StructLayout(LayoutKind.Sequential)]
         public struct SYSTEM_POWER_STATUS {
@@ -523,6 +561,25 @@ namespace DragonlandNative {
                     ep.SetMute(muteFlag == 1, ctx);
                 }
                 Marshal.ReleaseComObject(ep);
+                return true;
+            } catch {
+                return false;
+            }
+        }
+
+        public static bool CopySelectionToClipboard() {
+            try {
+                const uint KEYEVENTF_KEYUP = 0x0002;
+                byte[] releaseKeys = new byte[] { 0x12, 0xA4, 0xA5, 0x10, 0xA0, 0xA1, 0x5B, 0x5C, 0x54 };
+                foreach (byte vk in releaseKeys) {
+                    keybd_event(vk, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+                }
+                System.Threading.Thread.Sleep(25);
+                keybd_event(0x11, 0, 0, UIntPtr.Zero);
+                keybd_event(0x43, 0, 0, UIntPtr.Zero);
+                System.Threading.Thread.Sleep(20);
+                keybd_event(0x43, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+                keybd_event(0x11, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
                 return true;
             } catch {
                 return false;
@@ -928,6 +985,9 @@ while ($true) {
                         Emit-PowerIfChanged ([ref]$lastBat)
                         Emit-NetworkIfChanged ([ref]$lastNet)
                         Send-Line 'ACK:' ([PSCustomObject]@{ id = $cmdId; ok = $true })
+                    } elseif ($action -eq 'copyselection') {
+                        $ok = [DragonlandNative.Bridge]::CopySelectionToClipboard()
+                        Send-Line 'ACK:' ([PSCustomObject]@{ id = $cmdId; ok = $ok })
                     } elseif ($action -eq 'getbright') {
                         Emit-Brightness
                         Send-Line 'ACK:' ([PSCustomObject]@{ id = $cmdId; ok = $true })
@@ -1663,13 +1723,207 @@ function computeSystemStats(): SystemStatsPayload {
   return stats;
 }
 
+function resolveTargetDisplay(): Electron.Display {
+  const all = screen.getAllDisplays();
+  if (configuredTargetDisplayId !== null) {
+    const matched = all.find((d) => d.id === configuredTargetDisplayId);
+    if (matched) return matched;
+  }
+  return screen.getPrimaryDisplay();
+}
+
+function getDisplaysPayload() {
+  const all = screen.getAllDisplays();
+  const primaryId = screen.getPrimaryDisplay().id;
+  const displays: DisplayOption[] = all.map((d, idx) => ({
+    id: d.id,
+    label: `Display ${idx + 1} (${d.bounds.width}x${d.bounds.height})${d.id === primaryId ? ' • Primary' : ''}`,
+    isPrimary: d.id === primaryId,
+    bounds: {
+      x: d.bounds.x,
+      y: d.bounds.y,
+      width: d.bounds.width,
+      height: d.bounds.height,
+    },
+  }));
+  return {
+    displays,
+    targetDisplayId: configuredTargetDisplayId,
+  };
+}
+
+function emitDisplaysUpdated() {
+  const payload = getDisplaysPayload();
+  if (
+    settingsWindow &&
+    !settingsWindow.isDestroyed() &&
+    !settingsWindow.webContents.isLoading()
+  ) {
+    settingsWindow.webContents.send('displays:updated', payload);
+  }
+  if (
+    mainWindow &&
+    !mainWindow.isDestroyed() &&
+    !mainWindow.webContents.isLoading()
+  ) {
+    mainWindow.webContents.send('displays:updated', payload);
+  }
+}
+
+async function handleInstantTranslateShortcut() {
+  suppressClipboardPollUntil = Date.now() + 1800;
+  let prevText = '';
+  try {
+    prevText = (await Promise.resolve(clipboard.readText())) ?? '';
+  } catch {
+    prevText = '';
+  }
+
+  await new Promise((r) => setTimeout(r, 40));
+  await sendWorkerCommand('copyselection');
+  await new Promise((r) => setTimeout(r, 150));
+
+  let capturedText = '';
+  try {
+    capturedText = (await Promise.resolve(clipboard.readText())) ?? '';
+  } catch {
+    capturedText = '';
+  }
+
+  const textToTranslate = capturedText.trim();
+
+  if (prevText && capturedText !== prevText) {
+    try {
+      await Promise.resolve(clipboard.writeText(prevText));
+      lastPolledClipboardText = prevText.trim();
+    } catch {
+      // Ignore restore errors
+    }
+  }
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.showInactive();
+    mainWindow.setAlwaysOnTop(true, 'screen-saver');
+    mainWindow.webContents.send('translate:instant-text', {
+      id: ++instantTranslateSeq,
+      text: textToTranslate,
+    });
+  }
+}
+
+function registerConfiguredShortcuts(
+  next?: Partial<ShortcutConfig> | null
+): ShortcutStatusItem[] {
+  if (next && typeof next === 'object') {
+    configuredShortcuts = {
+      toggleNotch:
+        typeof next.toggleNotch === 'string' && next.toggleNotch.trim()
+          ? next.toggleNotch.trim()
+          : configuredShortcuts.toggleNotch,
+      instantTranslate:
+        typeof next.instantTranslate === 'string' &&
+        next.instantTranslate.trim()
+          ? next.instantTranslate.trim()
+          : configuredShortcuts.instantTranslate,
+      toggleFocus:
+        typeof next.toggleFocus === 'string' && next.toggleFocus.trim()
+          ? next.toggleFocus.trim()
+          : configuredShortcuts.toggleFocus,
+    };
+  }
+
+  globalShortcut.unregisterAll();
+
+  const seenAccelerators = new Set<string>();
+  const statuses: ShortcutStatusItem[] = [];
+
+  const entries: Array<{
+    action: ShortcutActionId;
+    accelerator: string;
+    handler: () => void;
+  }> = [
+    {
+      action: 'toggleNotch',
+      accelerator: configuredShortcuts.toggleNotch,
+      handler: () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.showInactive();
+          mainWindow.webContents.send('notch:toggle-expand');
+        }
+      },
+    },
+    {
+      action: 'instantTranslate',
+      accelerator: configuredShortcuts.instantTranslate,
+      handler: () => {
+        void handleInstantTranslateShortcut();
+      },
+    },
+    {
+      action: 'toggleFocus',
+      accelerator: configuredShortcuts.toggleFocus,
+      handler: () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('notch:toggle-focus');
+        }
+      },
+    },
+  ];
+
+  for (const item of entries) {
+    const acc = item.accelerator.trim();
+    const accKey = acc.toLowerCase();
+    if (!acc) {
+      statuses.push({
+        action: item.action,
+        accelerator: acc,
+        ok: false,
+        error: 'Kombinasi tombol kosong',
+      });
+      continue;
+    }
+    if (seenAccelerators.has(accKey)) {
+      statuses.push({
+        action: item.action,
+        accelerator: acc,
+        ok: false,
+        error: 'Shortcut duplikat dengan aksi lain',
+      });
+      continue;
+    }
+    seenAccelerators.add(accKey);
+
+    try {
+      const ok = globalShortcut.register(acc, item.handler);
+      statuses.push({
+        action: item.action,
+        accelerator: acc,
+        ok,
+        ...(ok
+          ? {}
+          : { error: 'Sedang dipakai aplikasi lain atau tidak didukung' }),
+      });
+    } catch (err) {
+      statuses.push({
+        action: item.action,
+        accelerator: acc,
+        ok: false,
+        error: err instanceof Error ? err.message : 'Format shortcut tidak valid',
+      });
+    }
+  }
+
+  shortcutStatuses = statuses;
+  return statuses;
+}
+
 function getCenteredTopBounds() {
-  const primaryDisplay = screen.getPrimaryDisplay();
-  const { x, y, width, height } = primaryDisplay.bounds;
+  const targetDisplay = resolveTargetDisplay();
+  const { x, y, width, height } = targetDisplay.bounds;
   const winWidth = Math.min(WINDOW_WIDTH, width);
   const winHeight = Math.min(WINDOW_HEIGHT, height);
   return {
-    x: Math.round(x + width / 2 - winWidth / 2),
+    x: Math.round(x + (width - winWidth) / 2),
     y,
     width: winWidth,
     height: winHeight,
@@ -1841,7 +2095,7 @@ function buildCursorPayload(
   cursor: Electron.Point,
   winBounds: Electron.Rectangle
 ): CursorTrackingPayload {
-  const primaryDisplay = screen.getPrimaryDisplay();
+  const activeDisplay = screen.getDisplayMatching(winBounds);
   return {
     cursorX: cursor.x,
     cursorY: cursor.y,
@@ -1849,8 +2103,8 @@ function buildCursorPayload(
     windowY: winBounds.y,
     windowWidth: winBounds.width,
     windowHeight: winBounds.height,
-    screenWidth: primaryDisplay.bounds.width,
-    screenHeight: primaryDisplay.bounds.height,
+    screenWidth: activeDisplay.bounds.width,
+    screenHeight: activeDisplay.bounds.height,
     timestamp: Date.now(),
   };
 }
@@ -1913,6 +2167,7 @@ function recordClipboardText(rawText: string) {
 }
 
 async function pollClipboardTick() {
+  if (Date.now() < suppressClipboardPollUntil) return;
   try {
     const raw = await Promise.resolve(clipboard.readText());
     const trimmed = typeof raw === 'string' ? raw.trim() : '';
@@ -2669,6 +2924,30 @@ function registerIpcHandlers() {
       latestThemeSettings = nextSettings;
       recomputeWindowContextAndNotify();
 
+      const nextDisplayId =
+        typeof nextSettings.targetDisplayId === 'number' &&
+        Number.isFinite(nextSettings.targetDisplayId)
+          ? nextSettings.targetDisplayId
+          : null;
+      if (nextDisplayId !== configuredTargetDisplayId) {
+        configuredTargetDisplayId = nextDisplayId;
+        repositionWindow();
+      }
+
+      if (
+        nextSettings.shortcuts &&
+        typeof nextSettings.shortcuts === 'object'
+      ) {
+        const sc = nextSettings.shortcuts as Partial<ShortcutConfig>;
+        if (
+          sc.toggleNotch !== configuredShortcuts.toggleNotch ||
+          sc.instantTranslate !== configuredShortcuts.instantTranslate ||
+          sc.toggleFocus !== configuredShortcuts.toggleFocus
+        ) {
+          registerConfiguredShortcuts(sc);
+        }
+      }
+
       if (
         mainWindow &&
         !mainWindow.isDestroyed() &&
@@ -2683,6 +2962,95 @@ function registerIpcHandlers() {
         event.sender.id !== settingsWindow.webContents.id
       ) {
         settingsWindow.webContents.send('settings:updated', nextSettings);
+      }
+    }
+  );
+
+  ipcMain.handle(
+    'shortcuts:update',
+    (_event, next: Partial<ShortcutConfig>) => {
+      return registerConfiguredShortcuts(next);
+    }
+  );
+
+  ipcMain.handle('shortcuts:get-status', () => {
+    return shortcutStatuses;
+  });
+
+  ipcMain.handle('displays:get', () => {
+    return getDisplaysPayload();
+  });
+
+  ipcMain.handle('displays:set-target', (_event, displayId: number | null) => {
+    configuredTargetDisplayId =
+      typeof displayId === 'number' && Number.isFinite(displayId)
+        ? displayId
+        : null;
+    repositionWindow();
+    const payload = getDisplaysPayload();
+    emitDisplaysUpdated();
+    return payload;
+  });
+
+  ipcMain.handle(
+    'translate:text',
+    async (_event, rawText: string, rawTargetLang: string) => {
+      const text = typeof rawText === 'string' ? rawText.trim() : '';
+      const allowed = new Set(['id', 'en', 'ja', 'ko', 'ar']);
+      const targetLang = allowed.has(rawTargetLang) ? rawTargetLang : 'id';
+      if (!text) {
+        return {
+          ok: true,
+          translatedText: '',
+          detectedLang: 'auto',
+          targetLang,
+        };
+      }
+
+      try {
+        const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(
+          targetLang
+        )}&dt=t&q=${encodeURIComponent(text)}`;
+        const res = await net.fetch(url, {
+          signal: AbortSignal.timeout(7000),
+        });
+        if (!res.ok) {
+          return {
+            ok: false,
+            translatedText: '',
+            detectedLang: 'auto',
+            targetLang,
+            error: `HTTP ${res.status}`,
+          };
+        }
+        const json = (await res.json()) as unknown[];
+        const segments = Array.isArray(json?.[0])
+          ? (json[0] as unknown[])
+          : [];
+        const translatedText = segments
+          .map((seg) =>
+            Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''
+          )
+          .join('');
+        const detectedLang =
+          typeof json?.[2] === 'string' && json[2] ? json[2] : 'auto';
+        return {
+          ok: true,
+          translatedText,
+          detectedLang,
+          targetLang,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          translatedText: '',
+          detectedLang: 'auto',
+          targetLang,
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Gagal terhubung ke layanan terjemahan',
+        };
       }
     }
   );
@@ -2748,6 +3116,7 @@ app.whenReady().then(() => {
   createWindow();
   createTray();
   startWindowsBridgeWorker();
+  registerConfiguredShortcuts();
 
   powerMonitor.on('on-ac', () => {
     void sendWorkerCommand('probebat');
@@ -2756,9 +3125,13 @@ app.whenReady().then(() => {
     void sendWorkerCommand('probebat');
   });
 
-  screen.on('display-metrics-changed', repositionWindow);
-  screen.on('display-added', repositionWindow);
-  screen.on('display-removed', repositionWindow);
+  const handleDisplayTopologyChanged = () => {
+    repositionWindow();
+    emitDisplaysUpdated();
+  };
+  screen.on('display-metrics-changed', handleDisplayTopologyChanged);
+  screen.on('display-added', handleDisplayTopologyChanged);
+  screen.on('display-removed', handleDisplayTopologyChanged);
 });
 
 app.on('second-instance', () => {
@@ -2766,6 +3139,10 @@ app.on('second-instance', () => {
     repositionWindow();
     mainWindow.showInactive();
   }
+});
+
+app.on('will-quit', () => {
+  globalShortcut.unregisterAll();
 });
 
 app.on('before-quit', () => {

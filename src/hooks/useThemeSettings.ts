@@ -9,10 +9,19 @@ import {
   ModuleId,
   ModulesPreferences,
   SatelliteId,
+  ShortcutActionId,
+  ShortcutConfig,
   StandbyDisplayMode,
   ThemePresetId,
   ThemeSettings,
+  TranslateLanguageCode,
 } from '../types/dragonland';
+
+export const DEFAULT_SHORTCUTS: ShortcutConfig = {
+  toggleNotch: 'Alt+Space',
+  instantTranslate: 'Alt+T',
+  toggleFocus: 'Alt+F',
+};
 
 const STORAGE_KEY = 'dragonland_theme_settings_v1';
 
@@ -74,6 +83,7 @@ export const DEFAULT_THEME_SETTINGS: ThemeSettings = {
     notes: false,
     controls: false,
     shelf: true,
+    translate: true,
   },
   windowsNotificationsEnabled: true,
   showMiniLyricsInIdle: false,
@@ -89,6 +99,9 @@ export const DEFAULT_THEME_SETTINGS: ThemeSettings = {
   },
   autoHideCustomApps: [],
   autoCheckUpdates: true,
+  shortcuts: { ...DEFAULT_SHORTCUTS },
+  targetDisplayId: null,
+  translateTargetLang: 'id',
 };
 
 export const THEME_PRESETS: Array<{
@@ -296,7 +309,36 @@ function sanitizeThemeSettings(
       typeof parsed.modules?.shelf === 'boolean'
         ? parsed.modules.shelf
         : DEFAULT_THEME_SETTINGS.modules.shelf,
+    translate:
+      typeof parsed.modules?.translate === 'boolean'
+        ? parsed.modules.translate
+        : DEFAULT_THEME_SETTINGS.modules.translate,
   };
+
+  const shortcuts: ShortcutConfig = {
+    toggleNotch:
+      typeof parsed.shortcuts?.toggleNotch === 'string' &&
+      parsed.shortcuts.toggleNotch.trim()
+        ? parsed.shortcuts.toggleNotch.trim()
+        : DEFAULT_SHORTCUTS.toggleNotch,
+    instantTranslate:
+      typeof parsed.shortcuts?.instantTranslate === 'string' &&
+      parsed.shortcuts.instantTranslate.trim()
+        ? parsed.shortcuts.instantTranslate.trim()
+        : DEFAULT_SHORTCUTS.instantTranslate,
+    toggleFocus:
+      typeof parsed.shortcuts?.toggleFocus === 'string' &&
+      parsed.shortcuts.toggleFocus.trim()
+        ? parsed.shortcuts.toggleFocus.trim()
+        : DEFAULT_SHORTCUTS.toggleFocus,
+  };
+
+  const validLangs: TranslateLanguageCode[] = ['id', 'en', 'ja', 'ko', 'ar'];
+  const translateTargetLang: TranslateLanguageCode = validLangs.includes(
+    parsed.translateTargetLang as TranslateLanguageCode
+  )
+    ? (parsed.translateTargetLang as TranslateLanguageCode)
+    : DEFAULT_THEME_SETTINGS.translateTargetLang;
 
   const validAdzanPresets: AdzanPresetId[] = [
     'mishary',
@@ -435,6 +477,13 @@ function sanitizeThemeSettings(
       typeof parsed.autoCheckUpdates === 'boolean'
         ? parsed.autoCheckUpdates
         : DEFAULT_THEME_SETTINGS.autoCheckUpdates,
+    shortcuts,
+    targetDisplayId:
+      typeof parsed.targetDisplayId === 'number' &&
+      Number.isFinite(parsed.targetDisplayId)
+        ? parsed.targetDisplayId
+        : null,
+    translateTargetLang,
   };
 }
 
@@ -802,6 +851,45 @@ export function useThemeSettings() {
     }));
   }, []);
 
+  const setShortcut = useCallback(
+    (action: ShortcutActionId, accelerator: string) => {
+      const cleaned = accelerator.trim();
+      if (!cleaned) return;
+      setSettings((prev) => ({
+        ...prev,
+        shortcuts: {
+          ...prev.shortcuts,
+          [action]: cleaned,
+        },
+      }));
+    },
+    []
+  );
+
+  const resetShortcuts = useCallback(() => {
+    setSettings((prev) => ({
+      ...prev,
+      shortcuts: { ...DEFAULT_SHORTCUTS },
+    }));
+  }, []);
+
+  const setTargetDisplayId = useCallback((targetDisplayId: number | null) => {
+    setSettings((prev) => ({
+      ...prev,
+      targetDisplayId,
+    }));
+  }, []);
+
+  const setTranslateTargetLang = useCallback(
+    (translateTargetLang: TranslateLanguageCode) => {
+      setSettings((prev) => ({
+        ...prev,
+        translateTargetLang,
+      }));
+    },
+    []
+  );
+
   const resetTheme = useCallback(() => {
     setSettings(DEFAULT_THEME_SETTINGS);
   }, []);
@@ -944,6 +1032,10 @@ export function useThemeSettings() {
     addAutoHideCustomApp,
     removeAutoHideCustomApp,
     setAutoCheckUpdates,
+    setShortcut,
+    resetShortcuts,
+    setTargetDisplayId,
+    setTranslateTargetLang,
     resetTheme,
   };
 }
