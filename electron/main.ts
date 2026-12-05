@@ -115,6 +115,9 @@ export interface AppUpdateInfo {
   currentVersion: string;
   latestVersion: string;
   downloadUrl: string;
+  releaseUrl?: string;
+  releaseNotes?: string;
+  assetName?: string;
   message: string;
   checkedAt: number;
 }
@@ -1851,63 +1854,76 @@ function compareSemver(a: string, b: string): number {
   return 0;
 }
 
-function getConfiguredGithubRepo(): string | null {
-  if (process.env.DRAGONLAND_GITHUB_REPO) {
-    return process.env.DRAGONLAND_GITHUB_REPO.trim();
-  }
-  try {
-    const pkgPath = path.join(app.getAppPath(), 'package.json');
-    const raw = fs.readFileSync(pkgPath, 'utf8');
-    const parsed = JSON.parse(raw) as {
-      repository?: string | { url?: string };
-    };
-    const repoUrl =
-      typeof parsed.repository === 'string'
-        ? parsed.repository
-        : parsed.repository?.url ?? '';
-    const match = repoUrl.match(/github\.com[:/]([^/]+\/[^/.]+)(?:\.git)?/i);
-    return match ? match[1] : null;
-  } catch {
-    return null;
-  }
-}
+const LANDLORD_GITHUB_REPO = 'LangKingz/LandLord-website';
+const LANDLORD_RELEASES_API_URL = `https://api.github.com/repos/${LANDLORD_GITHUB_REPO}/releases/latest`;
+const LANDLORD_RELEASES_PAGE_URL = `https://github.com/${LANDLORD_GITHUB_REPO}/releases`;
+const LANDLORD_LATEST_RELEASE_URL = `https://github.com/${LANDLORD_GITHUB_REPO}/releases/latest`;
 
 async function checkForAppUpdates(): Promise<AppUpdateInfo> {
-  const currentVersion = app.getVersion();
-  const repo = getConfiguredGithubRepo();
-
-  if (!repo) {
-    await new Promise((r) => setTimeout(r, 320));
-    return {
-      status: 'up-to-date',
-      currentVersion,
-      latestVersion: currentVersion,
-      downloadUrl: '',
-      message: `Aplikasi sudah versi terbaru (v${currentVersion})`,
-      checkedAt: Date.now(),
-    };
-  }
+  const currentVersion = app.getVersion().trim().replace(/^v/i, '');
 
   try {
-    const res = await net.fetch(
-      `https://api.github.com/repos/${repo}/releases/latest`,
-      {
-        headers: {
-          'User-Agent': `Dragonland/${currentVersion}`,
-          Accept: 'application/vnd.github+json',
-        },
-        signal: AbortSignal.timeout(4500),
-      }
-    );
+    const res = await net.fetch(LANDLORD_RELEASES_API_URL, {
+      headers: {
+        'User-Agent': `Landlord/${currentVersion}`,
+        Accept: 'application/vnd.github+json',
+      },
+      signal: AbortSignal.timeout(7000),
+    });
+
+    if (res.status === 404) {
+      return {
+        status: 'up-to-date',
+        currentVersion,
+        latestVersion: currentVersion,
+        downloadUrl: LANDLORD_RELEASES_PAGE_URL,
+        releaseUrl: LANDLORD_RELEASES_PAGE_URL,
+        releaseNotes: '',
+        message: 'Landlord sudah menggunakan versi terbaru',
+        checkedAt: Date.now(),
+      };
+    }
+
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
     }
+
     const data = (await res.json()) as {
       tag_name?: string;
+      body?: string;
       html_url?: string;
+      assets?: Array<{
+        name?: string;
+        browser_download_url?: string;
+      }>;
     };
-    const latestVersion = (data.tag_name ?? currentVersion).replace(/^v/i, '');
-    const downloadUrl = data.html_url ?? `https://github.com/${repo}/releases`;
+
+    const rawTag =
+      typeof data.tag_name === 'string' && data.tag_name.trim()
+        ? data.tag_name.trim()
+        : currentVersion;
+    const latestVersion = rawTag.replace(/^v/i, '');
+    const releaseUrl =
+      typeof data.html_url === 'string' && data.html_url.trim()
+        ? data.html_url.trim()
+        : LANDLORD_LATEST_RELEASE_URL;
+    const releaseNotes =
+      typeof data.body === 'string' ? data.body.trim() : '';
+
+    const assets = Array.isArray(data.assets) ? data.assets : [];
+    const exeAssets = assets.filter(
+      (a) =>
+        typeof a?.name === 'string' &&
+        /\.exe$/i.test(a.name) &&
+        typeof a.browser_download_url === 'string' &&
+        /^https?:\/\//i.test(a.browser_download_url)
+    );
+    const preferredExe =
+      exeAssets.find((a) => /setup|installer/i.test(a.name ?? '')) ??
+      exeAssets[0];
+
+    const downloadUrl = preferredExe?.browser_download_url ?? releaseUrl;
+    const assetName = preferredExe?.name ?? '';
 
     if (compareSemver(latestVersion, currentVersion) > 0) {
       return {
@@ -1915,7 +1931,10 @@ async function checkForAppUpdates(): Promise<AppUpdateInfo> {
         currentVersion,
         latestVersion,
         downloadUrl,
-        message: `Tersedia v${latestVersion}`,
+        releaseUrl,
+        releaseNotes,
+        assetName,
+        message: `Tersedia versi baru v${latestVersion}`,
         checkedAt: Date.now(),
       };
     }
@@ -1924,8 +1943,11 @@ async function checkForAppUpdates(): Promise<AppUpdateInfo> {
       status: 'up-to-date',
       currentVersion,
       latestVersion,
-      downloadUrl,
-      message: `Aplikasi sudah versi terbaru (v${currentVersion})`,
+      downloadUrl: releaseUrl,
+      releaseUrl,
+      releaseNotes,
+      assetName,
+      message: 'Landlord sudah menggunakan versi terbaru',
       checkedAt: Date.now(),
     };
   } catch {
@@ -1933,8 +1955,10 @@ async function checkForAppUpdates(): Promise<AppUpdateInfo> {
       status: 'error',
       currentVersion,
       latestVersion: currentVersion,
-      downloadUrl: repo ? `https://github.com/${repo}/releases` : '',
-      message: 'Gagal memeriksa pembaruan',
+      downloadUrl: LANDLORD_LATEST_RELEASE_URL,
+      releaseUrl: LANDLORD_RELEASES_PAGE_URL,
+      releaseNotes: '',
+      message: 'Gagal memeriksa pembaruan. Periksa koneksi internet Anda.',
       checkedAt: Date.now(),
     };
   }

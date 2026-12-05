@@ -97,6 +97,9 @@ export interface AppUpdateInfo {
   currentVersion: string;
   latestVersion: string;
   downloadUrl: string;
+  releaseUrl?: string;
+  releaseNotes?: string;
+  assetName?: string;
   message: string;
   checkedAt: number;
 }
