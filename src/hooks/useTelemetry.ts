@@ -64,11 +64,15 @@ export function useTelemetry() {
       }, 2500);
     };
 
-    void api.getTelemetry().then(handleNext);
+    let active = true;
+    void api.getTelemetry().then((initial) => {
+      if (active) handleNext(initial);
+    });
     const unsubTelemetry = api.onTelemetryUpdate(handleNext);
     const unsubWifi = api.onWifiConnected(handleWifiConnected);
 
     return () => {
+      active = false;
       unsubTelemetry();
       unsubWifi();
       if (flashTimerRef.current !== null) {

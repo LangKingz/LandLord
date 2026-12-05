@@ -14,7 +14,9 @@ import {
   Tray,
 } from 'electron';
 import { ChildProcessWithoutNullStreams, execFile, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import nodeNet from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -117,9 +119,10 @@ export interface AppUpdateInfo {
   checkedAt: number;
 }
 
-export interface BrightnessState {
+export interface BluetoothState {
   supported: boolean;
-  level: number;
+  enabled: boolean;
+  connectedDevice: string;
 }
 
 export interface ClipboardHistoryItem {
@@ -268,13 +271,15 @@ const DESKTOP_SHELL_CLASSES = new Set([
   'xaml_windowedpopupclass',
 ]);
 
-const WINDOW_WIDTH = 1080;
-const WINDOW_HEIGHT = 840;
+const WINDOW_WIDTH = 820;
+const WINDOW_HEIGHT = 420;
 const POLL_INTERVAL_MS = 40;
-const SYSTEM_STATS_INTERVAL_MS = 1000;
-const PING_INTERVAL_MS = 5000;
-const WLAN_POLL_INTERVAL_MS = 3000;
-const CLIPBOARD_POLL_INTERVAL_MS = 1000;
+const POLL_INTERVAL_STEALTH_MS = 120;
+const SYSTEM_STATS_INTERVAL_MS = 2000;
+const SYSTEM_TELEMETRY_INTERVAL_MS = 10000;
+const CLIPBOARD_POLL_INTERVAL_MS = 1500;
+const MEDIA_ACTIVE_POLL_INTERVAL_MS = 1500;
+const MEDIA_IDLE_POLL_INTERVAL_MS = 4000;
 const MAX_CLIPBOARD_ITEMS = 8;
 const BRIDGE_GAP_PX = 14;
 const EXIT_HYSTERESIS_PX = 24;
@@ -283,18 +288,56 @@ const HOVER_COOLDOWN_MS = 250;
 
 let mainWindow: BrowserWindow | null = null;
 let settingsWindow: BrowserWindow | null = null;
+let rulerWindow: BrowserWindow | null = null;
 let latestThemeSettings: Record<string, unknown> | null = null;
+
+interface ActiveQrSharePayload {
+  token: string;
+  kind: 'text' | 'file';
+  text: string;
+  filePath: string;
+  fileName: string;
+  fileSize: number;
+}
+
+let qrShareServer: http.Server | null = null;
+let qrSharePort = 0;
+let qrSharePayload: ActiveQrSharePayload | null = null;
+const qrShareSockets = new Set<nodeNet.Socket>();
 let tray: Tray | null = null;
 let pollTimer: NodeJS.Timeout | null = null;
 let statsTimer: NodeJS.Timeout | null = null;
-let pingTimer: NodeJS.Timeout | null = null;
-let wlanTimer: NodeJS.Timeout | null = null;
+let statsWarmupTimer: NodeJS.Timeout | null = null;
+let systemTelemetryTimer: NodeJS.Timeout | null = null;
+let mediaPollTimer: NodeJS.Timeout | null = null;
 let clipboardTimer: NodeJS.Timeout | null = null;
+let workerRestartTimer: NodeJS.Timeout | null = null;
+
+// Process / poll guards & conditional monitoring states
+let isPollingMedia = false;
+let isPollingSystem = false;
+let isWorkerStarting = false;
+let isSystemStatsActive = false;
+let isAutoHidePaused = false;
+let isClipboardModuleEnabled = true;
+let configuredNotchScale = 1.1;
+
+let cachedWinBounds: Electron.Rectangle | null = null;
+let cachedDisplaySize: { width: number; height: number } = {
+  width: 1920,
+  height: 1080,
+};
+let hitRegionsDirty = true;
+let pendingHoverReeval = false;
 
 let clipboardHistory: ClipboardHistoryItem[] = [];
 let lastPolledClipboardText = '';
 let suppressClipboardPollUntil = 0;
-let latestBrightnessState: BrightnessState = { supported: false, level: 100 };
+let latestBluetoothState: BluetoothState = {
+  supported: false,
+  enabled: false,
+  connectedDevice: '',
+};
 
 let configuredTargetDisplayId: number | null = null;
 let configuredShortcuts: ShortcutConfig = {
@@ -309,8 +352,14 @@ let wlanHydrated = false;
 let lastWlanConnected = false;
 let lastWlanSsid = '';
 
-const itunesArtCache = new Map<string, string | null>();
+// Single-track artwork caches (strictly bounded to 1 active song in memory)
+let activeItunesArtCache: { lookupKey: string; url: string | null } | null = null;
 const itunesInFlight = new Set<string>();
+let activeAlbumArtCache: { trackKey: string; art: string } = {
+  trackKey: '',
+  art: '',
+};
+let lastSentMediaArtSignature = '';
 
 let lastCursorX = Number.NaN;
 let lastCursorY = Number.NaN;
@@ -384,6 +433,15 @@ const gotTheLock = app.requestSingleInstanceLock();
 if (!gotTheLock) {
   app.quit();
 }
+
+// Memory-saving V8 & Chromium switches (must be called before app.whenReady)
+app.commandLine.appendSwitch('js-flags', '--max-old-space-size=128');
+app.commandLine.appendSwitch('disable-gpu-shader-disk-cache');
+app.commandLine.appendSwitch(
+  'disable-features',
+  'SpareRendererForSitePerProcess,BackForwardCache'
+);
+app.commandLine.appendSwitch('disk-cache-size', '10485760');
 
 /**
  * Single-quoted unified PowerShell worker script (no double quotes inside)
@@ -472,7 +530,19 @@ namespace DragonlandNative {
             public int BatteryFullLifeTime;
         }
         [DllImport("kernel32.dll")] static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS lpSystemPowerStatus);
+        [DllImport("kernel32.dll")] static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize);
         [DllImport("shcore.dll")] static extern int CreateStreamOverRandomAccessStream([MarshalAs(UnmanagedType.IUnknown)] object randomAccessStream, ref Guid riid, out IStream ppv);
+
+        private static IMMDeviceEnumerator _cachedEnumerator = null;
+
+        public static void TrimMemory() {
+            try {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                SetProcessWorkingSetSize(Process.GetCurrentProcess().Handle, new IntPtr(-1), new IntPtr(-1));
+            } catch {}
+        }
 
         public static string ReadStreamDataUrl(object rasObj) {
             if (rasObj == null) return "";
@@ -482,28 +552,29 @@ namespace DragonlandNative {
                 int hr = CreateStreamOverRandomAccessStream(rasObj, ref iid, out istream);
                 if (hr != 0 || istream == null) return "";
                 istream.Seek(0, 0, IntPtr.Zero);
-                var ms = new MemoryStream();
-                byte[] buf = new byte[16384];
-                IntPtr pcbRead = Marshal.AllocHGlobal(4);
-                try {
-                    while (ms.Length <= 2097152) {
-                        Marshal.WriteInt32(pcbRead, 0);
-                        istream.Read(buf, buf.Length, pcbRead);
-                        int n = Marshal.ReadInt32(pcbRead);
-                        if (n <= 0) break;
-                        ms.Write(buf, 0, n);
+                using (var ms = new MemoryStream()) {
+                    byte[] buf = new byte[16384];
+                    IntPtr pcbRead = Marshal.AllocHGlobal(4);
+                    try {
+                        while (ms.Length <= 1572864) {
+                            Marshal.WriteInt32(pcbRead, 0);
+                            istream.Read(buf, buf.Length, pcbRead);
+                            int n = Marshal.ReadInt32(pcbRead);
+                            if (n <= 0) break;
+                            ms.Write(buf, 0, n);
+                        }
+                    } finally {
+                        Marshal.FreeHGlobal(pcbRead);
                     }
-                } finally {
-                    Marshal.FreeHGlobal(pcbRead);
+                    if (ms.Length == 0) return "";
+                    byte[] data = ms.ToArray();
+                    string mime = (data.Length >= 8 && data[0] == 0x89 && data[1] == 0x50)
+                        ? "image/png"
+                        : (data.Length >= 4 && data[0] == 0x52 && data[1] == 0x49)
+                            ? "image/webp"
+                            : "image/jpeg";
+                    return "data:" + mime + ";base64," + Convert.ToBase64String(data);
                 }
-                if (ms.Length == 0) return "";
-                byte[] data = ms.ToArray();
-                string mime = (data.Length >= 8 && data[0] == 0x89 && data[1] == 0x50)
-                    ? "image/png"
-                    : (data.Length >= 4 && data[0] == 0x52 && data[1] == 0x49)
-                        ? "image/webp"
-                        : "image/jpeg";
-                return "data:" + mime + ";base64," + Convert.ToBase64String(data);
             } catch {
                 return "";
             } finally {
@@ -525,14 +596,21 @@ namespace DragonlandNative {
         }
 
         private static IAudioEndpointVolume GetEndpoint() {
-            var enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
+            if (_cachedEnumerator == null) {
+                _cachedEnumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
+            }
             IMMDevice dev;
-            enumerator.GetDefaultAudioEndpoint(0, 1, out dev);
+            try {
+                _cachedEnumerator.GetDefaultAudioEndpoint(0, 1, out dev);
+            } catch {
+                try { Marshal.ReleaseComObject(_cachedEnumerator); } catch {}
+                _cachedEnumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
+                _cachedEnumerator.GetDefaultAudioEndpoint(0, 1, out dev);
+            }
             Guid iid = typeof(IAudioEndpointVolume).GUID;
             object epObj;
             dev.Activate(ref iid, 23, IntPtr.Zero, out epObj);
             Marshal.ReleaseComObject(dev);
-            Marshal.ReleaseComObject(enumerator);
             return (IAudioEndpointVolume)epObj;
         }
 
@@ -670,12 +748,17 @@ $script:lastThumbKey = ''
 
 function Get-ThumbnailDataUrl($thumbRef) {
     if ($null -eq $thumbRef) { return '' }
+    $stream = $null
     try {
         $stream = AwaitWinRt ($thumbRef.OpenReadAsync()) ([Windows.Storage.Streams.IRandomAccessStreamWithContentType])
         if ($null -eq $stream) { return '' }
         return [DragonlandNative.Bridge]::ReadStreamDataUrl($stream)
     } catch {
         return ''
+    } finally {
+        if ($null -ne $stream) {
+            try { $stream.Dispose() } catch {}
+        }
     }
 }
 
@@ -778,6 +861,7 @@ function Emit-SmtcState($manager) {
             sourceApp = $sourceApp
             albumArt = $albumArtPayload
         })
+        $albumArtPayload = ''
     } catch {
         $script:lastThumbKey = ''
         Send-Line 'STATE:' ([PSCustomObject]@{
@@ -811,32 +895,81 @@ function Emit-ForegroundIfChanged([ref]$lastFg) {
     }
 }
 
-function Emit-Brightness {
+[Windows.Networking.Connectivity.NetworkInformation, Windows.Networking.Connectivity, ContentType = WindowsRuntime] | Out-Null
+[Windows.Devices.Radios.Radio, Windows.System.Devices, ContentType = WindowsRuntime] | Out-Null
+[Windows.Devices.Radios.RadioAccessStatus, Windows.System.Devices, ContentType = WindowsRuntime] | Out-Null
+[Windows.Devices.Radios.RadioKind, Windows.System.Devices, ContentType = WindowsRuntime] | Out-Null
+[Windows.Devices.Radios.RadioState, Windows.System.Devices, ContentType = WindowsRuntime] | Out-Null
+[Windows.Devices.Enumeration.DeviceInformation, Windows.Devices.Enumeration, ContentType = WindowsRuntime] | Out-Null
+[Windows.Devices.Enumeration.DeviceInformationCollection, Windows.Devices.Enumeration, ContentType = WindowsRuntime] | Out-Null
+
+function Get-ConnectedBluetoothName {
     try {
-        $b = Get-WmiObject -Namespace root/WMI -Class WmiMonitorBrightness -ErrorAction Stop | Select-Object -First 1
-        if ($null -ne $b) {
-            [Console]::Out.WriteLine('BRIGHT:1|' + [int]$b.CurrentBrightness)
-            [Console]::Out.Flush()
-            return
+        $q = [char]34
+        $aqsClassic = 'System.Devices.Aep.ProtocolId:=' + $q + '{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}' + $q + ' AND System.Devices.Aep.IsConnected:=System.StructuredQueryType.Boolean#True'
+        $devs = AwaitWinRt ([Windows.Devices.Enumeration.DeviceInformation]::FindAllAsync($aqsClassic)) ([Windows.Devices.Enumeration.DeviceInformationCollection])
+        if ($null -ne $devs) {
+            foreach ($d in $devs) {
+                if ($null -ne $d -and -not [string]::IsNullOrWhiteSpace($d.Name)) {
+                    return ([string]$d.Name).Trim().Replace('|', ' ')
+                }
+            }
+        }
+        $aqsBle = 'System.Devices.Aep.ProtocolId:=' + $q + '{bb7bb05e-5972-42b5-94fc-76eaa7084d49}' + $q + ' AND System.Devices.Aep.IsConnected:=System.StructuredQueryType.Boolean#True'
+        $bleDevs = AwaitWinRt ([Windows.Devices.Enumeration.DeviceInformation]::FindAllAsync($aqsBle)) ([Windows.Devices.Enumeration.DeviceInformationCollection])
+        if ($null -ne $bleDevs) {
+            foreach ($d in $bleDevs) {
+                if ($null -ne $d -and -not [string]::IsNullOrWhiteSpace($d.Name)) {
+                    return ([string]$d.Name).Trim().Replace('|', ' ')
+                }
+            }
         }
     } catch {}
-    [Console]::Out.WriteLine('BRIGHT:0|100')
+    return ''
+}
+
+function Emit-BluetoothState {
+    $supported = 0
+    $enabled = 0
+    $devName = ''
+    try {
+        $radios = AwaitWinRt ([Windows.Devices.Radios.Radio]::GetRadiosAsync()) ([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]])
+        if ($null -ne $radios) {
+            foreach ($r in $radios) {
+                if ($r.Kind -eq [Windows.Devices.Radios.RadioKind]::Bluetooth) {
+                    $supported = 1
+                    $enabled = if ($r.State -eq [Windows.Devices.Radios.RadioState]::On) { 1 } else { 0 }
+                    break
+                }
+            }
+        }
+        if ($enabled -eq 1) {
+            $devName = Get-ConnectedBluetoothName
+        }
+    } catch {}
+    [Console]::Out.WriteLine('BT:' + $supported + '|' + $enabled + '|' + $devName)
     [Console]::Out.Flush()
 }
 
-function Set-BrightnessLevel([int]$pct) {
+function Toggle-RadioByKind($targetKind) {
     try {
-        $clamped = [Math]::Max(0, [Math]::Min(100, $pct))
-        $m = Get-WmiObject -Namespace root/WMI -Class WmiMonitorBrightnessMethods -ErrorAction Stop | Select-Object -First 1
-        if ($null -ne $m) {
-            $m.WmiSetBrightness([uint32]1, [byte]$clamped) | Out-Null
-            return $true
+        AwaitWinRt ([Windows.Devices.Radios.Radio]::RequestAccessAsync()) ([Windows.Devices.Radios.RadioAccessStatus]) | Out-Null
+        $radios = AwaitWinRt ([Windows.Devices.Radios.Radio]::GetRadiosAsync()) ([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]])
+        if ($null -eq $radios) { return $false }
+        foreach ($r in $radios) {
+            if ($r.Kind -eq $targetKind) {
+                $nextState = if ($r.State -eq [Windows.Devices.Radios.RadioState]::On) {
+                    [Windows.Devices.Radios.RadioState]::Off
+                } else {
+                    [Windows.Devices.Radios.RadioState]::On
+                }
+                $status = AwaitWinRt ($r.SetStateAsync($nextState)) ([Windows.Devices.Radios.RadioAccessStatus])
+                return ($status -eq [Windows.Devices.Radios.RadioAccessStatus]::Allowed)
+            }
         }
     } catch {}
     return $false
 }
-
-[Windows.Networking.Connectivity.NetworkInformation, Windows.Networking.Connectivity, ContentType = WindowsRuntime] | Out-Null
 
 function Emit-PowerIfChanged([ref]$lastBat) {
     $raw = [DragonlandNative.Bridge]::GetPowerState()
@@ -904,6 +1037,13 @@ function Emit-NewNotifications {
             $script:notifSeeded = $true
             return
         }
+        if ($seenNotifIds.Count -gt 400) {
+            $seenNotifIds.Clear()
+            foreach ($n in $list) {
+                [void]$seenNotifIds.Add([uint32]$n.Id)
+            }
+            return
+        }
         foreach ($n in $list) {
             $nid = [uint32]$n.Id
             if (-not $seenNotifIds.Contains($nid)) {
@@ -937,12 +1077,15 @@ $buf = New-Object byte[] 1024
 $pending = ''
 $readTask = $stdin.ReadAsync($buf, 0, $buf.Length)
 
-$smtcTick = 0
-$audioTick = 0
+$parentPid = 0
+try {
+    if ($env:LANDLORD_PARENT_PID) { $parentPid = [int]$env:LANDLORD_PARENT_PID }
+} catch { $parentPid = 0 }
+
 $fgTick = 0
-$batTick = 0
-$netTick = 0
 $notifTick = 0
+$parentTick = 0
+$trimTick = 0
 $lastVol = ''
 $lastFg = ''
 $lastBat = ''
@@ -953,12 +1096,12 @@ Emit-AudioIfChanged ([ref]$lastVol)
 Emit-ForegroundIfChanged ([ref]$lastFg)
 Emit-PowerIfChanged ([ref]$lastBat)
 Emit-NetworkIfChanged ([ref]$lastNet)
-Emit-Brightness
 Emit-NewNotifications
+[DragonlandNative.Bridge]::TrimMemory()
 
 while ($true) {
     try {
-        if ($readTask.Wait(100)) {
+        if ($readTask.Wait(250)) {
             $bytesRead = $readTask.Result
             if ($bytesRead -le 0) { break }
 
@@ -981,20 +1124,32 @@ while ($true) {
                     $action = $parts[1].ToLower()
                     $ok = $false
 
-                    if ($action -eq 'probebat') {
+                    if ($action -eq 'pollmedia') {
+                        $prevKey = $script:lastThumbKey
+                        Emit-SmtcState $mgr
+                        if ($script:lastThumbKey -ne $prevKey -and $script:lastThumbKey.Length -gt 0) {
+                            [DragonlandNative.Bridge]::TrimMemory()
+                        }
+                        Send-Line 'ACK:' ([PSCustomObject]@{ id = $cmdId; ok = $true })
+                    } elseif ($action -eq 'probebat' -or $action -eq 'pollsystem') {
                         Emit-PowerIfChanged ([ref]$lastBat)
                         Emit-NetworkIfChanged ([ref]$lastNet)
                         Send-Line 'ACK:' ([PSCustomObject]@{ id = $cmdId; ok = $true })
                     } elseif ($action -eq 'copyselection') {
                         $ok = [DragonlandNative.Bridge]::CopySelectionToClipboard()
                         Send-Line 'ACK:' ([PSCustomObject]@{ id = $cmdId; ok = $ok })
-                    } elseif ($action -eq 'getbright') {
-                        Emit-Brightness
+                    } elseif ($action -eq 'getbt') {
+                        Emit-BluetoothState
                         Send-Line 'ACK:' ([PSCustomObject]@{ id = $cmdId; ok = $true })
-                    } elseif ($action -eq 'setbright' -and $parts.Length -ge 3) {
-                        $blvl = [int]$parts[2]
-                        $ok = Set-BrightnessLevel $blvl
-                        Emit-Brightness
+                    } elseif ($action -eq 'togglebt') {
+                        $ok = Toggle-RadioByKind ([Windows.Devices.Radios.RadioKind]::Bluetooth)
+                        Start-Sleep -Milliseconds 180
+                        Emit-BluetoothState
+                        Send-Line 'ACK:' ([PSCustomObject]@{ id = $cmdId; ok = $ok })
+                    } elseif ($action -eq 'togglewifi') {
+                        $ok = Toggle-RadioByKind ([Windows.Devices.Radios.RadioKind]::WiFi)
+                        Start-Sleep -Milliseconds 250
+                        Emit-NetworkIfChanged ([ref]$lastNet)
                         Send-Line 'ACK:' ([PSCustomObject]@{ id = $cmdId; ok = $ok })
                     } elseif ($action -eq 'setvol' -and $parts.Length -ge 3) {
                         $lvl = [int]$parts[2]
@@ -1026,7 +1181,6 @@ while ($true) {
                         Send-Line 'ACK:' ([PSCustomObject]@{ id = $cmdId; ok = $ok })
                         Start-Sleep -Milliseconds 120
                         Emit-SmtcState $mgr
-                        $smtcTick = 0
                     }
                 }
             }
@@ -1039,22 +1193,12 @@ while ($true) {
         break
     }
 
-    $audioTick++
-    if ($audioTick -ge 2) {
-        $audioTick = 0
-        Emit-AudioIfChanged ([ref]$lastVol)
-    }
+    Emit-AudioIfChanged ([ref]$lastVol)
 
     $fgTick++
-    if ($fgTick -ge 5) {
+    if ($fgTick -ge 2) {
         $fgTick = 0
         Emit-ForegroundIfChanged ([ref]$lastFg)
-    }
-
-    $smtcTick++
-    if ($smtcTick -ge 10) {
-        $smtcTick = 0
-        Emit-SmtcState $mgr
     }
 
     $notifTick++
@@ -1063,16 +1207,23 @@ while ($true) {
         Emit-NewNotifications
     }
 
-    $batTick++
-    if ($batTick -ge 20) {
-        $batTick = 0
-        Emit-PowerIfChanged ([ref]$lastBat)
+    $trimTick++
+    if ($trimTick -ge 240) {
+        $trimTick = 0
+        [DragonlandNative.Bridge]::TrimMemory()
     }
 
-    $netTick++
-    if ($netTick -ge 50) {
-        $netTick = 0
-        Emit-NetworkIfChanged ([ref]$lastNet)
+    if ($parentPid -gt 0) {
+        $parentTick++
+        if ($parentTick -ge 15) {
+            $parentTick = 0
+            try {
+                $parentProc = [System.Diagnostics.Process]::GetProcessById($parentPid)
+                if ($null -eq $parentProc -or $parentProc.HasExited) { break }
+            } catch {
+                break
+            }
+        }
     }
 }
 `;
@@ -1193,19 +1344,54 @@ function recomputeWindowContextAndNotify() {
   }
 }
 
+function sendMediaStateToRenderer(state: WindowsMediaState, forceFullArt = false) {
+  if (
+    !mainWindow ||
+    mainWindow.isDestroyed() ||
+    mainWindow.webContents.isLoading()
+  ) {
+    return;
+  }
+
+  const art = state.albumArt ?? '';
+  const artSignature = art
+    ? `${state.title}::${state.artist}::${state.sourceApp}::${art.length}:${art.slice(0, 24)}`
+    : '';
+
+  if (
+    !forceFullArt &&
+    artSignature !== '' &&
+    artSignature === lastSentMediaArtSignature
+  ) {
+    mainWindow.webContents.send('media:update', {
+      ...state,
+      albumArt: '__KEEP__',
+    });
+    return;
+  }
+
+  lastSentMediaArtSignature = artSignature;
+  mainWindow.webContents.send('media:update', state);
+}
+
 async function resolveItunesArtwork(
   lookupKey: string,
   title: string,
   artist: string,
   expectedTrackKey: string
 ) {
-  if (itunesArtCache.has(lookupKey) || itunesInFlight.has(lookupKey)) return;
+  if (
+    activeItunesArtCache?.lookupKey === lookupKey ||
+    itunesInFlight.has(lookupKey)
+  ) {
+    return;
+  }
   itunesInFlight.add(lookupKey);
 
   try {
     const query = [artist, title].filter(Boolean).join(' ').trim();
     if (!query) {
-      itunesArtCache.set(lookupKey, null);
+      activeItunesArtCache = { lookupKey, url: null };
       return;
     }
 
@@ -1214,7 +1400,7 @@ async function resolveItunesArtwork(
       { signal: AbortSignal.timeout(4000) }
     );
     if (!res.ok) {
-      itunesArtCache.set(lookupKey, null);
+      activeItunesArtCache = { lookupKey, url: null };
       return;
     }
     const json = (await res.json()) as {
@@ -1226,30 +1412,74 @@ async function resolveItunesArtwork(
         ? rawUrl.replace(/\/\d+x\d+bb(\.\w+)$/i, '/300x300bb$1')
         : null;
 
-    itunesArtCache.set(lookupKey, highResUrl);
+    activeItunesArtCache = { lookupKey, url: highResUrl };
 
     if (highResUrl) {
       const currentKey = `${latestMediaState.title}::${latestMediaState.artist}::${latestMediaState.sourceApp}`;
       if (currentKey === expectedTrackKey && !latestMediaState.albumArt) {
+        activeAlbumArtCache = { trackKey: expectedTrackKey, art: '' };
         latestMediaState = {
           ...latestMediaState,
           albumArt: highResUrl,
           updatedAt: Date.now(),
         };
-        if (
-          mainWindow &&
-          !mainWindow.isDestroyed() &&
-          !mainWindow.webContents.isLoading()
-        ) {
-          mainWindow.webContents.send('media:update', latestMediaState);
-        }
+        sendMediaStateToRenderer(latestMediaState, true);
       }
     }
   } catch {
-    itunesArtCache.set(lookupKey, null);
+    activeItunesArtCache = { lookupKey, url: null };
   } finally {
     itunesInFlight.delete(lookupKey);
   }
+}
+
+function setSingleTrackAlbumArt(trackKey: string, rawArt: string): string {
+  if (!trackKey || !rawArt) {
+    activeAlbumArtCache = { trackKey: '', art: '' };
+    return '';
+  }
+
+  if (
+    activeAlbumArtCache.trackKey === trackKey &&
+    activeAlbumArtCache.art
+  ) {
+    return activeAlbumArtCache.art;
+  }
+
+  // Drop previous song's Base64 immediately before storing the current song
+  activeAlbumArtCache = { trackKey: '', art: '' };
+
+  let compactArt = rawArt;
+  if (rawArt.startsWith('data:image/') && rawArt.length > 20000) {
+    try {
+      const img = nativeImage.createFromDataURL(rawArt);
+      if (!img.isEmpty()) {
+        const size = img.getSize();
+        const maxDim = 128;
+        const resized =
+          size.width > maxDim || size.height > maxDim
+            ? img.resize({
+                width:
+                  size.width >= size.height
+                    ? maxDim
+                    : Math.max(1, Math.round((size.width / size.height) * maxDim)),
+                height:
+                  size.height > size.width
+                    ? maxDim
+                    : Math.max(1, Math.round((size.height / size.width) * maxDim)),
+              })
+            : img;
+        compactArt = `data:image/jpeg;base64,${resized.toJPEG(80).toString('base64')}`;
+      }
+    } catch {
+      // Keep original data URL if native resize fails
+    }
+  }
+
+  if (compactArt.startsWith('data:image/')) {
+    activeAlbumArtCache = { trackKey, art: compactArt };
+  }
+  return compactArt;
 }
 
 function handleWorkerStdoutLine(rawLine: string) {
@@ -1318,15 +1548,12 @@ function handleWorkerStdoutLine(rawLine: string) {
     return;
   }
 
-  if (line.startsWith('BRIGHT:')) {
-    const parts = line.slice(7).split('|');
-    const supported = parts[0] === '1';
-    const level = Number(parts[1]);
-    latestBrightnessState = {
-      supported,
-      level: Number.isFinite(level)
-        ? Math.max(0, Math.min(100, Math.round(level)))
-        : 100,
+  if (line.startsWith('BT:')) {
+    const parts = line.slice(3).split('|');
+    latestBluetoothState = {
+      supported: parts[0] === '1',
+      enabled: parts[1] === '1',
+      connectedDevice: (parts[2] ?? '').trim(),
     };
     return;
   }
@@ -1419,22 +1646,34 @@ function handleWorkerStdoutLine(rawLine: string) {
       const nextTrackKey = `${nextTitle}::${nextArtist}::${nextSource}`;
       const lookupKey = `${nextArtist.trim().toLowerCase()}::${nextTitle.trim().toLowerCase()}`;
 
+      if (!nextHasSession || nextTrackKey !== prevTrackKey) {
+        activeAlbumArtCache = { trackKey: '', art: '' };
+        activeItunesArtCache = null;
+      }
+
       let resolvedArt = '';
-      if (parsed.albumArt === '__KEEP__') {
+      if (!nextHasSession) {
+        resolvedArt = '';
+      } else if (parsed.albumArt === '__KEEP__') {
         resolvedArt =
-          nextTrackKey === prevTrackKey ? latestMediaState.albumArt ?? '' : '';
+          nextTrackKey === prevTrackKey
+            ? activeAlbumArtCache.trackKey === nextTrackKey && activeAlbumArtCache.art
+              ? activeAlbumArtCache.art
+              : latestMediaState.albumArt ?? ''
+            : '';
       } else if (
         typeof parsed.albumArt === 'string' &&
         parsed.albumArt.length > 0
       ) {
-        resolvedArt = parsed.albumArt;
+        resolvedArt = setSingleTrackAlbumArt(nextTrackKey, parsed.albumArt);
       }
 
       if (!resolvedArt && nextHasSession && nextTitle.trim()) {
-        const cached = itunesArtCache.get(lookupKey);
-        if (cached) {
-          resolvedArt = cached;
-        } else if (cached === undefined) {
+        if (activeItunesArtCache?.lookupKey === lookupKey) {
+          if (activeItunesArtCache.url) {
+            resolvedArt = activeItunesArtCache.url;
+          }
+        } else {
           void resolveItunesArtwork(lookupKey, nextTitle, nextArtist, nextTrackKey);
         }
       }
@@ -1458,14 +1697,7 @@ function handleWorkerStdoutLine(rawLine: string) {
       };
 
       latestMediaState = nextState;
-
-      if (
-        mainWindow &&
-        !mainWindow.isDestroyed() &&
-        !mainWindow.webContents.isLoading()
-      ) {
-        mainWindow.webContents.send('media:update', nextState);
-      }
+      sendMediaStateToRenderer(nextState, false);
     } catch {
       // Ignore malformed state JSON
     }
@@ -1473,7 +1705,15 @@ function handleWorkerStdoutLine(rawLine: string) {
 }
 
 function startWindowsBridgeWorker() {
-  if (process.platform !== 'win32' || workerStopped || workerProcess) return;
+  if (
+    process.platform !== 'win32' ||
+    workerStopped ||
+    workerProcess ||
+    isWorkerStarting
+  ) {
+    return;
+  }
+  isWorkerStarting = true;
 
   let scriptPath = '';
   try {
@@ -1492,10 +1732,16 @@ function startWindowsBridgeWorker() {
     {
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        LANDLORD_PARENT_PID: String(process.pid),
+      },
     }
   );
+  isWorkerStarting = false;
 
   workerProcess.stdout.setEncoding('utf8');
+  workerProcess.stderr.resume();
   workerProcess.stdout.on('data', (chunk: string) => {
     workerStdoutBuffer += chunk;
     const lines = workerStdoutBuffer.split(/\r?\n/);
@@ -1508,19 +1754,39 @@ function startWindowsBridgeWorker() {
 
   workerProcess.on('exit', () => {
     workerProcess = null;
+    workerStdoutBuffer = '';
+    isWorkerStarting = false;
+    isPollingMedia = false;
+    isPollingSystem = false;
     for (const [id, entry] of pendingControlRequests.entries()) {
       clearTimeout(entry.timer);
       entry.resolve(false);
       pendingControlRequests.delete(id);
     }
     if (!workerStopped) {
-      setTimeout(startWindowsBridgeWorker, 2000);
+      if (workerRestartTimer) clearTimeout(workerRestartTimer);
+      workerRestartTimer = setTimeout(() => {
+        workerRestartTimer = null;
+        startWindowsBridgeWorker();
+      }, 2000);
     }
   });
 }
 
 function stopWindowsBridgeWorker() {
   workerStopped = true;
+  if (workerRestartTimer) {
+    clearTimeout(workerRestartTimer);
+    workerRestartTimer = null;
+  }
+  workerStdoutBuffer = '';
+  isPollingMedia = false;
+  isPollingSystem = false;
+  for (const [id, entry] of pendingControlRequests.entries()) {
+    clearTimeout(entry.timer);
+    entry.resolve(false);
+    pendingControlRequests.delete(id);
+  }
   if (!workerProcess) return;
   try {
     if (workerProcess.stdin.writable) {
@@ -1920,8 +2186,9 @@ function registerConfiguredShortcuts(
 function getCenteredTopBounds() {
   const targetDisplay = resolveTargetDisplay();
   const { x, y, width, height } = targetDisplay.bounds;
+  const maxHeight = configuredNotchScale > 1.25 ? 440 : WINDOW_HEIGHT;
   const winWidth = Math.min(WINDOW_WIDTH, width);
-  const winHeight = Math.min(WINDOW_HEIGHT, height);
+  const winHeight = Math.min(maxHeight, height);
   return {
     x: Math.round(x + (width - winWidth) / 2),
     y,
@@ -2043,14 +2310,18 @@ function evaluateMouseInteraction(
 
   const now = Date.now();
   let effectiveExpanded = lastMouseInsideState;
-  if (
-    wantExpand !== lastMouseInsideState &&
-    now - lastHoverTransitionAt >= HOVER_COOLDOWN_MS
-  ) {
-    lastMouseInsideState = wantExpand;
-    lastHoverTransitionAt = now;
-    effectiveExpanded = wantExpand;
-    mainWindow.webContents.send('ui-hover-changed', wantExpand);
+  if (wantExpand !== lastMouseInsideState) {
+    if (now - lastHoverTransitionAt >= HOVER_COOLDOWN_MS) {
+      lastMouseInsideState = wantExpand;
+      lastHoverTransitionAt = now;
+      effectiveExpanded = wantExpand;
+      pendingHoverReeval = false;
+      mainWindow.webContents.send('ui-hover-changed', wantExpand);
+    } else {
+      pendingHoverReeval = true;
+    }
+  } else {
+    pendingHoverReeval = false;
   }
 
   // Separate satellite capture zone so satellites are clickable/hoverable without triggering main expand
@@ -2095,7 +2366,6 @@ function buildCursorPayload(
   cursor: Electron.Point,
   winBounds: Electron.Rectangle
 ): CursorTrackingPayload {
-  const activeDisplay = screen.getDisplayMatching(winBounds);
   return {
     cursorX: cursor.x,
     cursorY: cursor.y,
@@ -2103,8 +2373,8 @@ function buildCursorPayload(
     windowY: winBounds.y,
     windowWidth: winBounds.width,
     windowHeight: winBounds.height,
-    screenWidth: activeDisplay.bounds.width,
-    screenHeight: activeDisplay.bounds.height,
+    screenWidth: cachedDisplaySize.width,
+    screenHeight: cachedDisplaySize.height,
     timestamp: Date.now(),
   };
 }
@@ -2112,16 +2382,19 @@ function buildCursorPayload(
 function repositionWindow() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   const bounds = getCenteredTopBounds();
-  mainWindow.setBounds(
-    {
-      x: bounds.x,
-      y: bounds.y,
-      width: bounds.width,
-      height: bounds.height,
-    },
-    false
-  );
+  cachedWinBounds = {
+    x: bounds.x,
+    y: bounds.y,
+    width: bounds.width,
+    height: bounds.height,
+  };
+  cachedDisplaySize = {
+    width: bounds.screenWidth,
+    height: bounds.screenHeight,
+  };
+  mainWindow.setBounds(cachedWinBounds, false);
   mainWindow.setAlwaysOnTop(true, 'screen-saver');
+  hitRegionsDirty = true;
   forceSendNextCursorTick = true;
 }
 
@@ -2167,7 +2440,7 @@ function recordClipboardText(rawText: string) {
 }
 
 async function pollClipboardTick() {
-  if (Date.now() < suppressClipboardPollUntil) return;
+  if (!isClipboardModuleEnabled || Date.now() < suppressClipboardPollUntil) return;
   try {
     const raw = await Promise.resolve(clipboard.readText());
     const trimmed = typeof raw === 'string' ? raw.trim() : '';
@@ -2267,108 +2540,277 @@ async function refreshInternetPing() {
   emitTelemetryUpdate();
 }
 
-function pollWlanInterfaces() {
-  if (process.platform !== 'win32') return;
-  execFile(
-    'netsh',
-    ['wlan', 'show', 'interfaces'],
-    { windowsHide: true, timeout: 2500 },
-    (err, stdout) => {
-      if (err || !stdout) return;
+function pollWlanInterfaces(): Promise<void> {
+  if (process.platform !== 'win32') return Promise.resolve();
+  return new Promise((resolve) => {
+    execFile(
+      'netsh',
+      ['wlan', 'show', 'interfaces'],
+      { windowsHide: true, timeout: 2500 },
+      (err, stdout) => {
+        if (!err && stdout) {
+          const stateMatch = stdout.match(/^\s*(?:State|Status)\s*:\s*(.+)$/im);
+          const ssidMatch = stdout.match(/^\s*SSID\s*:\s*(.+)$/im);
 
-      const stateMatch = stdout.match(/^\s*(?:State|Status)\s*:\s*(.+)$/im);
-      const ssidMatch = stdout.match(/^\s*SSID\s*:\s*(.+)$/im);
+          const stateStr = (stateMatch?.[1] ?? '').trim().toLowerCase();
+          const connected = /\bconnected\b|\bterhubung\b/.test(stateStr);
+          const ssid = (ssidMatch?.[1] ?? '').trim();
 
-      const stateStr = (stateMatch?.[1] ?? '').trim().toLowerCase();
-      const connected = /\bconnected\b|\bterhubung\b/.test(stateStr);
-      const ssid = (ssidMatch?.[1] ?? '').trim();
+          if (connected && ssid) {
+            const becameConnected =
+              wlanHydrated && (!lastWlanConnected || ssid !== lastWlanSsid);
 
-      if (connected && ssid) {
-        const becameConnected =
-          wlanHydrated && (!lastWlanConnected || ssid !== lastWlanSsid);
+            lastWlanConnected = true;
+            lastWlanSsid = ssid;
+            wlanHydrated = true;
 
-        lastWlanConnected = true;
-        lastWlanSsid = ssid;
-        wlanHydrated = true;
+            latestTelemetry = {
+              ...latestTelemetry,
+              networkConnected: true,
+              networkType: 'wifi',
+              networkName: ssid,
+              timestamp: Date.now(),
+            };
+            emitTelemetryUpdate();
 
-        latestTelemetry = {
-          ...latestTelemetry,
-          networkConnected: true,
-          networkType: 'wifi',
-          networkName: ssid,
-          timestamp: Date.now(),
-        };
-        emitTelemetryUpdate();
-
-        if (
-          becameConnected &&
-          mainWindow &&
-          !mainWindow.isDestroyed() &&
-          !mainWindow.webContents.isLoading()
-        ) {
-          mainWindow.webContents.send('wifi:connected', {
-            ssid,
-            networkName: ssid,
-            pingMs: latestTelemetry.pingMs,
-            timestamp: Date.now(),
-          } satisfies WifiConnectedEvent);
+            if (
+              becameConnected &&
+              mainWindow &&
+              !mainWindow.isDestroyed() &&
+              !mainWindow.webContents.isLoading()
+            ) {
+              mainWindow.webContents.send('wifi:connected', {
+                ssid,
+                networkName: ssid,
+                pingMs: latestTelemetry.pingMs,
+                timestamp: Date.now(),
+              } satisfies WifiConnectedEvent);
+            }
+          } else {
+            wlanHydrated = true;
+            lastWlanConnected = false;
+            lastWlanSsid = '';
+          }
         }
-      } else {
-        wlanHydrated = true;
-        lastWlanConnected = false;
-        lastWlanSsid = '';
+        resolve();
       }
+    );
+  });
+}
+
+async function runSystemTelemetryPoll() {
+  if (isPollingSystem || isAutoHidePaused) return;
+  isPollingSystem = true;
+  try {
+    await sendWorkerCommand('pollsystem');
+    await pollWlanInterfaces();
+    await refreshInternetPing();
+  } finally {
+    isPollingSystem = false;
+  }
+}
+
+async function pollMediaTick() {
+  if (workerStopped || !workerProcess || isPollingMedia || isAutoHidePaused) {
+    return;
+  }
+  isPollingMedia = true;
+  try {
+    await sendWorkerCommand('pollmedia');
+  } finally {
+    isPollingMedia = false;
+  }
+}
+
+function scheduleNextMediaPoll(immediate = false) {
+  if (mediaPollTimer) {
+    clearTimeout(mediaPollTimer);
+    mediaPollTimer = null;
+  }
+  if (
+    workerStopped ||
+    !mainWindow ||
+    mainWindow.isDestroyed() ||
+    isAutoHidePaused
+  ) {
+    return;
+  }
+  const hasPlayingMedia =
+    latestMediaState.hasActiveSession && latestMediaState.status === 'Playing';
+  const delayMs = immediate
+    ? 250
+    : hasPlayingMedia
+      ? MEDIA_ACTIVE_POLL_INTERVAL_MS
+      : MEDIA_IDLE_POLL_INTERVAL_MS;
+
+  mediaPollTimer = setTimeout(() => {
+    mediaPollTimer = null;
+    void pollMediaTick().finally(() => {
+      scheduleNextMediaPoll(false);
+    });
+  }, delayMs);
+}
+
+function syncSystemStatsMonitor() {
+  const shouldRun =
+    Boolean(mainWindow && !mainWindow.isDestroyed()) &&
+    isSystemStatsActive &&
+    !isAutoHidePaused;
+
+  if (statsWarmupTimer) {
+    clearTimeout(statsWarmupTimer);
+    statsWarmupTimer = null;
+  }
+
+  if (!shouldRun) {
+    if (statsTimer) {
+      clearInterval(statsTimer);
+      statsTimer = null;
     }
-  );
+    return;
+  }
+
+  // Refresh CPU tick baseline if stale so opening System tab reports live CPU%
+  if (Date.now() - latestSystemStats.timestamp > SYSTEM_STATS_INTERVAL_MS * 2.5) {
+    prevCpuSnapshot = readCpuSnapshot();
+    statsWarmupTimer = setTimeout(() => {
+      statsWarmupTimer = null;
+      if (
+        mainWindow &&
+        !mainWindow.isDestroyed() &&
+        !mainWindow.webContents.isLoading() &&
+        isSystemStatsActive &&
+        !isAutoHidePaused
+      ) {
+        mainWindow.webContents.send('system-stats', computeSystemStats());
+      }
+    }, 250);
+  } else if (
+    mainWindow &&
+    !mainWindow.isDestroyed() &&
+    !mainWindow.webContents.isLoading()
+  ) {
+    mainWindow.webContents.send('system-stats', computeSystemStats());
+  }
+
+  if (!statsTimer) {
+    statsTimer = setInterval(() => {
+      if (
+        !mainWindow ||
+        mainWindow.isDestroyed() ||
+        mainWindow.webContents.isLoading() ||
+        !isSystemStatsActive ||
+        isAutoHidePaused
+      ) {
+        return;
+      }
+      mainWindow.webContents.send('system-stats', computeSystemStats());
+    }, SYSTEM_STATS_INTERVAL_MS);
+  }
+}
+
+function syncSystemTelemetryMonitor(runImmediate = false) {
+  const shouldRun =
+    Boolean(mainWindow && !mainWindow.isDestroyed()) && !isAutoHidePaused;
+
+  if (!shouldRun) {
+    if (systemTelemetryTimer) {
+      clearInterval(systemTelemetryTimer);
+      systemTelemetryTimer = null;
+    }
+    return;
+  }
+
+  if (runImmediate) {
+    void runSystemTelemetryPoll();
+  }
+
+  if (!systemTelemetryTimer) {
+    systemTelemetryTimer = setInterval(() => {
+      void runSystemTelemetryPoll();
+    }, SYSTEM_TELEMETRY_INTERVAL_MS);
+  }
+}
+
+function syncClipboardMonitor() {
+  const shouldRun =
+    Boolean(mainWindow && !mainWindow.isDestroyed()) && isClipboardModuleEnabled;
+
+  if (!shouldRun) {
+    if (clipboardTimer) {
+      clearInterval(clipboardTimer);
+      clipboardTimer = null;
+    }
+    return;
+  }
+
+  if (!clipboardTimer) {
+    void pollClipboardTick();
+    clipboardTimer = setInterval(() => {
+      void pollClipboardTick();
+    }, CLIPBOARD_POLL_INTERVAL_MS);
+  }
+}
+
+function runCursorAndHoverTick() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.webContents.isLoading()) return;
+
+  const cursor = screen.getCursorScreenPoint();
+  const winBounds = cachedWinBounds ?? mainWindow.getBounds();
+  const cursorMoved =
+    forceSendNextCursorTick ||
+    cursor.x !== lastCursorX ||
+    cursor.y !== lastCursorY;
+
+  if (
+    cursorMoved ||
+    hitRegionsDirty ||
+    pendingHoverReeval ||
+    interactiveRegions.isDragging
+  ) {
+    hitRegionsDirty = false;
+    evaluateMouseInteraction(cursor, winBounds);
+  }
+
+  if (isAutoHidePaused) {
+    lastCursorX = cursor.x;
+    lastCursorY = cursor.y;
+    return;
+  }
+
+  if (cursorMoved) {
+    lastCursorX = cursor.x;
+    lastCursorY = cursor.y;
+    forceSendNextCursorTick = false;
+
+    mainWindow.webContents.send(
+      'cursor-position',
+      buildCursorPayload(cursor, winBounds)
+    );
+  }
+}
+
+function syncCursorPollTimer() {
+  if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+
+  const intervalMs = isAutoHidePaused
+    ? POLL_INTERVAL_STEALTH_MS
+    : POLL_INTERVAL_MS;
+  pollTimer = setInterval(runCursorAndHoverTick, intervalMs);
 }
 
 function startPolling() {
   stopPolling();
-
-  pollTimer = setInterval(() => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    if (mainWindow.webContents.isLoading()) return;
-
-    const cursor = screen.getCursorScreenPoint();
-    const winBounds = mainWindow.getBounds();
-
-    evaluateMouseInteraction(cursor, winBounds);
-
-    if (
-      forceSendNextCursorTick ||
-      cursor.x !== lastCursorX ||
-      cursor.y !== lastCursorY
-    ) {
-      lastCursorX = cursor.x;
-      lastCursorY = cursor.y;
-      forceSendNextCursorTick = false;
-
-      mainWindow.webContents.send(
-        'cursor-position',
-        buildCursorPayload(cursor, winBounds)
-      );
-    }
-  }, POLL_INTERVAL_MS);
-
-  statsTimer = setInterval(() => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    if (mainWindow.webContents.isLoading()) return;
-
-    mainWindow.webContents.send('system-stats', computeSystemStats());
-  }, SYSTEM_STATS_INTERVAL_MS);
-
-  void refreshInternetPing();
-  pingTimer = setInterval(() => {
-    void refreshInternetPing();
-  }, PING_INTERVAL_MS);
-
-  pollWlanInterfaces();
-  wlanTimer = setInterval(pollWlanInterfaces, WLAN_POLL_INTERVAL_MS);
-
-  void pollClipboardTick();
-  clipboardTimer = setInterval(() => {
-    void pollClipboardTick();
-  }, CLIPBOARD_POLL_INTERVAL_MS);
+  syncCursorPollTimer();
+  syncSystemStatsMonitor();
+  syncClipboardMonitor();
+  syncSystemTelemetryMonitor(true);
+  scheduleNextMediaPoll(false);
 }
 
 function stopPolling() {
@@ -2376,17 +2818,21 @@ function stopPolling() {
     clearInterval(pollTimer);
     pollTimer = null;
   }
+  if (statsWarmupTimer) {
+    clearTimeout(statsWarmupTimer);
+    statsWarmupTimer = null;
+  }
   if (statsTimer) {
     clearInterval(statsTimer);
     statsTimer = null;
   }
-  if (pingTimer) {
-    clearInterval(pingTimer);
-    pingTimer = null;
+  if (systemTelemetryTimer) {
+    clearInterval(systemTelemetryTimer);
+    systemTelemetryTimer = null;
   }
-  if (wlanTimer) {
-    clearInterval(wlanTimer);
-    wlanTimer = null;
+  if (mediaPollTimer) {
+    clearTimeout(mediaPollTimer);
+    mediaPollTimer = null;
   }
   if (clipboardTimer) {
     clearInterval(clipboardTimer);
@@ -2579,6 +3025,16 @@ function createTray() {
 
 function createWindow() {
   const bounds = getCenteredTopBounds();
+  cachedWinBounds = {
+    x: bounds.x,
+    y: bounds.y,
+    width: bounds.width,
+    height: bounds.height,
+  };
+  cachedDisplaySize = {
+    width: bounds.screenWidth,
+    height: bounds.screenHeight,
+  };
 
   mainWindow = new BrowserWindow({
     width: bounds.width,
@@ -2603,6 +3059,8 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
+      spellcheck: false,
+      backgroundThrottling: true,
     },
   });
 
@@ -2617,6 +3075,7 @@ function createWindow() {
     mainWindow.setAlwaysOnTop(true, 'screen-saver');
     mainWindow.setIgnoreMouseEvents(true, { forward: true });
     lastIgnoreMouseEvents = true;
+    hitRegionsDirty = true;
     forceSendNextCursorTick = true;
   });
 
@@ -2626,8 +3085,11 @@ function createWindow() {
     lastIgnoreMouseEvents = true;
     lastMouseInsideState = false;
     lastHoverTransitionAt = 0;
+    pendingHoverReeval = false;
+    hitRegionsDirty = true;
     forceSendNextCursorTick = true;
-    mainWindow.webContents.send('media:update', latestMediaState);
+    lastSentMediaArtSignature = '';
+    sendMediaStateToRenderer(latestMediaState, true);
     mainWindow.webContents.send('volume:update', latestVolumeState);
     mainWindow.webContents.send('window:context-update', latestWindowContext);
     mainWindow.webContents.send('telemetry:update', latestTelemetry);
@@ -2635,6 +3097,9 @@ function createWindow() {
 
   mainWindow.on('closed', () => {
     stopPolling();
+    void stopQrShareServer();
+    closeRulerWindow();
+    cachedWinBounds = null;
     mainWindow = null;
   });
 
@@ -2673,6 +3138,8 @@ function openSettingsWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
+      spellcheck: false,
+      backgroundThrottling: true,
     },
   });
 
@@ -2702,11 +3169,567 @@ function openSettingsWindow() {
   }
 }
 
+function escapeHtml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function formatShareBytes(bytes: number): string {
+  if (bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(kb >= 100 ? 0 : 1)} KB`;
+  const mb = kb / 1024;
+  if (mb < 1024) return `${mb.toFixed(mb >= 100 ? 0 : 1)} MB`;
+  return `${(mb / 1024).toFixed(2)} GB`;
+}
+
+function getLocalLanIpv4(): string | null {
+  const ifaces = os.networkInterfaces();
+  const candidates: Array<{ address: string; score: number }> = [];
+  const virtualPattern =
+    /vethernet|wsl|docker|vmware|virtualbox|vbox|hyper-v|hamachi|tailscale|zerotier|loopback|bluetooth|teredo|isatap/i;
+  const preferredPattern = /wi-?fi|wlan|wireless|ethernet|eth|en\d/i;
+
+  for (const [name, entries] of Object.entries(ifaces)) {
+    if (!entries) continue;
+    for (const info of entries) {
+      if (info.family !== 'IPv4' || info.internal) continue;
+      if (info.address.startsWith('169.254.')) continue;
+
+      let score = 0;
+      if (!virtualPattern.test(name)) score += 100;
+      if (preferredPattern.test(name)) score += 30;
+      if (info.address.startsWith('192.168.')) score += 20;
+      else if (info.address.startsWith('10.')) score += 15;
+      else if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(info.address)) score += 10;
+
+      candidates.push({ address: info.address, score });
+    }
+  }
+
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => b.score - a.score);
+  return candidates[0].address;
+}
+
+function renderQrShareHtml(payload: ActiveQrSharePayload): string {
+  const isFile = payload.kind === 'file';
+  const trimmedText = payload.text.trim();
+  const isUrl = !isFile && /^https?:\/\/\S+$/i.test(trimmedText);
+  const safeText = escapeHtml(payload.text);
+  const safeFileName = escapeHtml(payload.fileName);
+  const safeSize = escapeHtml(formatShareBytes(payload.fileSize));
+  const downloadHref = `/s/${payload.token}/download`;
+
+  const bodyCard = isFile
+    ? `
+      <div class="meta">Local File Drop</div>
+      <div class="file-name">${safeFileName}</div>
+      <div class="file-size">${safeSize}</div>
+      <a class="btn primary" href="${downloadHref}" download>Download File</a>
+    `
+    : `
+      <div class="meta">Shared Text / Link</div>
+      <pre id="shared-text" class="text-box">${safeText}</pre>
+      <div class="actions">
+        <button id="copy-btn" class="btn primary" type="button">Copy Text</button>
+        ${isUrl ? `<a class="btn secondary" href="${escapeHtml(trimmedText)}" target="_blank" rel="noopener noreferrer">Open Link</a>` : ''}
+      </div>
+      <script>
+        (function () {
+          var btn = document.getElementById('copy-btn');
+          var el = document.getElementById('shared-text');
+          if (!btn || !el) return;
+          btn.addEventListener('click', function () {
+            var text = el.textContent || '';
+            function ok() {
+              btn.textContent = 'Copied!';
+              btn.classList.add('done');
+              setTimeout(function () {
+                btn.textContent = 'Copy Text';
+                btn.classList.remove('done');
+              }, 1600);
+            }
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              navigator.clipboard.writeText(text).then(ok).catch(fallback);
+            } else {
+              fallback();
+            }
+            function fallback() {
+              var ta = document.createElement('textarea');
+              ta.value = text;
+              ta.style.position = 'fixed';
+              ta.style.opacity = '0';
+              document.body.appendChild(ta);
+              ta.focus();
+              ta.select();
+              try { document.execCommand('copy'); ok(); } catch (e) {}
+              document.body.removeChild(ta);
+            }
+          });
+        })();
+      </script>
+    `;
+
+  return `<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Landlord Local Drop</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100dvh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      background: #09090b;
+      color: #f4f4f5;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+    }
+    .card {
+      width: 100%;
+      max-width: 440px;
+      background: #121217;
+      border: 1px solid rgba(255,255,255,0.09);
+      border-radius: 20px;
+      padding: 22px;
+      box-shadow: 0 20px 50px rgba(0,0,0,0.55);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      color: #a1a1aa;
+      margin-bottom: 14px;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 999px;
+      background: #a78bfa;
+      box-shadow: 0 0 10px #a78bfa;
+    }
+    .meta {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: #71717a;
+      margin-bottom: 8px;
+    }
+    .text-box {
+      margin: 0 0 16px;
+      padding: 14px;
+      max-height: 46vh;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      border-radius: 14px;
+      background: rgba(255,255,255,0.04);
+      border: 1px solid rgba(255,255,255,0.07);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 14px;
+      line-height: 1.5;
+      color: #fafafa;
+    }
+    .file-name {
+      font-size: 17px;
+      font-weight: 600;
+      word-break: break-word;
+      margin-bottom: 4px;
+    }
+    .file-size {
+      font-size: 13px;
+      color: #a1a1aa;
+      margin-bottom: 18px;
+    }
+    .actions { display: flex; gap: 10px; flex-wrap: wrap; }
+    .btn {
+      flex: 1;
+      min-width: 120px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 12px 16px;
+      border-radius: 12px;
+      font-size: 14px;
+      font-weight: 600;
+      text-decoration: none;
+      border: 1px solid transparent;
+      cursor: pointer;
+      transition: opacity 0.15s, background 0.15s;
+    }
+    .btn.primary { background: #a78bfa; color: #09090b; }
+    .btn.primary.done { background: #34d399; color: #052e16; }
+    .btn.secondary {
+      background: rgba(255,255,255,0.06);
+      border-color: rgba(255,255,255,0.12);
+      color: #f4f4f5;
+    }
+    .btn:active { opacity: 0.85; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="brand"><span class="dot"></span>Landlord · Wi-Fi Drop</div>
+    ${bodyCard}
+  </main>
+</body>
+</html>`;
+}
+
+function stopQrShareServer(): Promise<boolean> {
+  qrSharePayload = null;
+  qrSharePort = 0;
+
+  for (const sock of qrShareSockets) {
+    try {
+      sock.destroy();
+    } catch {
+      // Ignore socket teardown errors
+    }
+  }
+  qrShareSockets.clear();
+
+  const server = qrShareServer;
+  qrShareServer = null;
+  if (!server) return Promise.resolve(true);
+
+  return new Promise<boolean>((resolve) => {
+    try {
+      server.close(() => resolve(true));
+    } catch {
+      resolve(true);
+    }
+  });
+}
+
+async function startQrShareServer(request: {
+  kind: 'text' | 'file';
+  text?: string;
+  filePath?: string;
+}): Promise<{
+  ok: boolean;
+  url: string;
+  ip: string;
+  port: number;
+  kind: 'text' | 'file';
+  label: string;
+  sizeBytes?: number;
+  error?: string;
+}> {
+  const kind = request?.kind === 'file' ? 'file' : 'text';
+  const ip = getLocalLanIpv4();
+  if (!ip) {
+    await stopQrShareServer();
+    return {
+      ok: false,
+      url: '',
+      ip: '',
+      port: 0,
+      kind,
+      label: '',
+      error: 'Tidak ada jaringan Wi-Fi / LAN aktif',
+    };
+  }
+
+  let nextPayload: ActiveQrSharePayload;
+  const token = crypto.randomBytes(6).toString('hex');
+
+  if (kind === 'file') {
+    const filePath = typeof request.filePath === 'string' ? request.filePath.trim() : '';
+    if (!filePath) {
+      return {
+        ok: false,
+        url: '',
+        ip,
+        port: 0,
+        kind,
+        label: '',
+        error: 'Pilih file terlebih dahulu',
+      };
+    }
+    try {
+      const stat = fs.statSync(filePath);
+      if (!stat.isFile()) {
+        return {
+          ok: false,
+          url: '',
+          ip,
+          port: 0,
+          kind,
+          label: '',
+          error: 'Hanya file tunggal yang didukung',
+        };
+      }
+      nextPayload = {
+        token,
+        kind: 'file',
+        text: '',
+        filePath,
+        fileName: path.basename(filePath),
+        fileSize: stat.size,
+      };
+    } catch {
+      return {
+        ok: false,
+        url: '',
+        ip,
+        port: 0,
+        kind,
+        label: '',
+        error: 'File tidak ditemukan atau tidak dapat dibaca',
+      };
+    }
+  } else {
+    const text = typeof request.text === 'string' ? request.text : '';
+    if (!text.trim()) {
+      return {
+        ok: false,
+        url: '',
+        ip,
+        port: 0,
+        kind,
+        label: '',
+        error: 'Masukkan teks atau tautan terlebih dahulu',
+      };
+    }
+    nextPayload = {
+      token,
+      kind: 'text',
+      text,
+      filePath: '',
+      fileName: '',
+      fileSize: Buffer.byteLength(text, 'utf8'),
+    };
+  }
+
+  qrSharePayload = nextPayload;
+
+  if (!qrShareServer) {
+    const server = http.createServer((req, res) => {
+      const active = qrSharePayload;
+      if (!active || !req.url) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Session ended');
+        return;
+      }
+
+      const reqPath = req.url.split('?')[0];
+      if (reqPath === `/s/${active.token}`) {
+        const html = renderQrShareHtml(active);
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(html);
+        return;
+      }
+
+      if (
+        active.kind === 'file' &&
+        reqPath === `/s/${active.token}/download`
+      ) {
+        try {
+          const stat = fs.statSync(active.filePath);
+          if (!stat.isFile()) {
+            res.writeHead(404);
+            res.end('File unavailable');
+            return;
+          }
+          const safeAsciiName = active.fileName.replace(/["\\\r\n]/g, '_');
+          const encodedName = encodeURIComponent(active.fileName);
+          res.writeHead(200, {
+            'Content-Type': 'application/octet-stream',
+            'Content-Length': String(stat.size),
+            'Content-Disposition': `attachment; filename="${safeAsciiName}"; filename*=UTF-8''${encodedName}`,
+            'Cache-Control': 'no-store',
+          });
+          const stream = fs.createReadStream(active.filePath);
+          stream.on('error', () => {
+            if (!res.headersSent) res.writeHead(500);
+            res.end();
+          });
+          req.on('close', () => {
+            stream.destroy();
+          });
+          stream.pipe(res);
+          return;
+        } catch {
+          res.writeHead(404);
+          res.end('File not found');
+          return;
+        }
+      }
+
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Not Found');
+    });
+
+    server.on('connection', (sock) => {
+      qrShareSockets.add(sock);
+      sock.once('close', () => {
+        qrShareSockets.delete(sock);
+      });
+    });
+
+    const boundPort = await new Promise<number>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '0.0.0.0', () => {
+        const addr = server.address();
+        if (addr && typeof addr === 'object') {
+          resolve(addr.port);
+        } else {
+          reject(new Error('Failed to bind local port'));
+        }
+      });
+    }).catch(() => 0);
+
+    if (!boundPort) {
+      try {
+        server.close();
+      } catch {
+        // Ignore close error
+      }
+      qrSharePayload = null;
+      return {
+        ok: false,
+        url: '',
+        ip,
+        port: 0,
+        kind,
+        label: '',
+        error: 'Gagal menyalakan server Wi-Fi lokal',
+      };
+    }
+
+    qrShareServer = server;
+    qrSharePort = boundPort;
+  }
+
+  return {
+    ok: true,
+    url: `http://${ip}:${qrSharePort}/s/${nextPayload.token}`,
+    ip,
+    port: qrSharePort,
+    kind: nextPayload.kind,
+    label:
+      nextPayload.kind === 'file'
+        ? nextPayload.fileName
+        : nextPayload.text.trim().replace(/\s+/g, ' ').slice(0, 60),
+    sizeBytes: nextPayload.fileSize,
+  };
+}
+
+function emitRulerState(active: boolean) {
+  if (
+    mainWindow &&
+    !mainWindow.isDestroyed() &&
+    !mainWindow.webContents.isLoading()
+  ) {
+    mainWindow.webContents.send('ruler:state-changed', active);
+  }
+}
+
+function closeRulerWindow() {
+  const win = rulerWindow;
+  rulerWindow = null;
+  if (win && !win.isDestroyed()) {
+    win.destroy();
+  }
+  emitRulerState(false);
+}
+
+function openRulerWindow(): boolean {
+  if (rulerWindow && !rulerWindow.isDestroyed()) {
+    rulerWindow.show();
+    rulerWindow.focus();
+    emitRulerState(true);
+    return true;
+  }
+
+  const targetDisplay = resolveTargetDisplay();
+  const { x, y, width, height } = targetDisplay.bounds;
+
+  rulerWindow = new BrowserWindow({
+    x,
+    y,
+    width,
+    height,
+    title: 'Landlord Screen Ruler',
+    transparent: true,
+    frame: false,
+    alwaysOnTop: true,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    hasShadow: false,
+    backgroundColor: '#00000000',
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+      spellcheck: false,
+      backgroundThrottling: true,
+    },
+  });
+
+  rulerWindow.setAlwaysOnTop(true, 'screen-saver');
+  rulerWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  rulerWindow.setBounds({ x, y, width, height }, false);
+
+  rulerWindow.webContents.on('before-input-event', (event, input) => {
+    if (input.type === 'keyDown' && input.key === 'Escape') {
+      event.preventDefault();
+      closeRulerWindow();
+    }
+  });
+
+  rulerWindow.once('ready-to-show', () => {
+    if (!rulerWindow || rulerWindow.isDestroyed()) return;
+    rulerWindow.show();
+    rulerWindow.focus();
+    rulerWindow.setAlwaysOnTop(true, 'screen-saver');
+  });
+
+  rulerWindow.on('closed', () => {
+    rulerWindow = null;
+    emitRulerState(false);
+  });
+
+  if (!app.isPackaged) {
+    void rulerWindow.loadURL('http://127.0.0.1:5173/#/ruler');
+  } else {
+    void rulerWindow.loadFile(path.join(__dirname, '../dist/index.html'), {
+      hash: 'ruler',
+    });
+  }
+
+  emitRulerState(true);
+  return true;
+}
+
 function registerIpcHandlers() {
   ipcMain.on(
     'update-hit-rects',
     (_event, payload: InteractiveRegionsPayload) => {
       interactiveRegions = payload;
+      hitRegionsDirty = true;
     }
   );
 
@@ -2714,11 +3737,24 @@ function registerIpcHandlers() {
     if (!mainWindow || mainWindow.isDestroyed()) return null;
     return buildCursorPayload(
       screen.getCursorScreenPoint(),
-      mainWindow.getBounds()
+      cachedWinBounds ?? mainWindow.getBounds()
     );
   });
 
   ipcMain.handle('get-system-stats', () => {
+    if (statsWarmupTimer) {
+      const totalMem = os.totalmem();
+      const freeMem = os.freemem();
+      const usedMem = Math.max(0, totalMem - freeMem);
+      const bytesPerGb = 1024 ** 3;
+      return {
+        ...latestSystemStats,
+        ramUsedGb: Number((usedMem / bytesPerGb).toFixed(1)),
+        ramTotalGb: Number((totalMem / bytesPerGb).toFixed(1)),
+        ramPercent: totalMem > 0 ? Math.round((usedMem / totalMem) * 100) : 0,
+        timestamp: Date.now(),
+      };
+    }
     if (Date.now() - latestSystemStats.timestamp > SYSTEM_STATS_INTERVAL_MS * 1.5) {
       return computeSystemStats();
     }
@@ -2752,19 +3788,6 @@ function registerIpcHandlers() {
     return true;
   });
 
-  ipcMain.handle('system:get-brightness', async () => {
-    await sendWorkerCommand('getbright');
-    return latestBrightnessState;
-  });
-
-  ipcMain.handle('system:set-brightness', async (_event, level: number) => {
-    const safe = Number.isFinite(level)
-      ? Math.max(0, Math.min(100, Math.round(level)))
-      : 100;
-    await sendWorkerCommand(`setbright|${safe}`);
-    return latestBrightnessState;
-  });
-
   ipcMain.handle('system:snip', async () => {
     try {
       await shell.openExternal('ms-screenclip:');
@@ -2781,6 +3804,46 @@ function registerIpcHandlers() {
       } catch {
         return false;
       }
+    }
+  });
+
+  ipcMain.handle('system:get-bluetooth', async () => {
+    await sendWorkerCommand('getbt');
+    return latestBluetoothState;
+  });
+
+  ipcMain.handle('system:toggle-bluetooth', async () => {
+    const ok = await sendWorkerCommand('togglebt');
+    if (!ok) {
+      try {
+        await shell.openExternal('ms-settings:bluetooth');
+      } catch {
+        // Ignore fallback open errors
+      }
+    }
+    return latestBluetoothState;
+  });
+
+  ipcMain.handle('system:toggle-wifi', async () => {
+    const ok = await sendWorkerCommand('togglewifi');
+    if (ok) {
+      void runSystemTelemetryPoll();
+      return true;
+    }
+    try {
+      await shell.openExternal('ms-settings:network-wifi');
+      return true;
+    } catch {
+      return false;
+    }
+  });
+
+  ipcMain.handle('system:open-network', async () => {
+    try {
+      await shell.openExternal('ms-settings:network-wifi');
+      return true;
+    } catch {
+      return false;
     }
   });
 
@@ -2903,7 +3966,36 @@ function registerIpcHandlers() {
 
   ipcMain.on('settings:close', () => {
     if (settingsWindow && !settingsWindow.isDestroyed()) {
-      settingsWindow.close();
+      const win = settingsWindow;
+      win.close();
+      if (!win.isDestroyed()) {
+        win.destroy();
+      }
+      settingsWindow = null;
+    }
+  });
+
+  ipcMain.on('system:set-monitoring', (_event, active: boolean) => {
+    const next = Boolean(active);
+    if (next !== isSystemStatsActive) {
+      isSystemStatsActive = next;
+      syncSystemStatsMonitor();
+    }
+  });
+
+  ipcMain.on('notch:stealth-state', (_event, hidden: boolean) => {
+    const next = Boolean(hidden);
+    if (next === isAutoHidePaused) return;
+    isAutoHidePaused = next;
+    syncCursorPollTimer();
+    syncSystemStatsMonitor();
+    syncSystemTelemetryMonitor(!next);
+    if (!next) {
+      forceSendNextCursorTick = true;
+      scheduleNextMediaPoll(true);
+    } else if (mediaPollTimer) {
+      clearTimeout(mediaPollTimer);
+      mediaPollTimer = null;
     }
   });
 
@@ -2923,6 +4015,29 @@ function registerIpcHandlers() {
       if (!nextSettings || typeof nextSettings !== 'object') return;
       latestThemeSettings = nextSettings;
       recomputeWindowContextAndNotify();
+
+      const rawModules = nextSettings.modules as
+        | Record<string, unknown>
+        | undefined;
+      const nextClipEnabled =
+        rawModules && typeof rawModules.clipboard === 'boolean'
+          ? rawModules.clipboard
+          : true;
+      if (nextClipEnabled !== isClipboardModuleEnabled) {
+        isClipboardModuleEnabled = nextClipEnabled;
+        syncClipboardMonitor();
+      }
+
+      const rawScale =
+        typeof nextSettings.notchScale === 'number' &&
+        Number.isFinite(nextSettings.notchScale)
+          ? Math.max(0.85, Math.min(1.35, nextSettings.notchScale))
+          : 1.1;
+      const prevNeedsTall = configuredNotchScale > 1.25;
+      configuredNotchScale = rawScale;
+      if ((rawScale > 1.25) !== prevNeedsTall) {
+        repositionWindow();
+      }
 
       const nextDisplayId =
         typeof nextSettings.targetDisplayId === 'number' &&
@@ -3097,6 +4212,53 @@ function registerIpcHandlers() {
     return latestWindowContext;
   });
 
+  ipcMain.handle(
+    'qr:start-share',
+    async (
+      _event,
+      payload: { kind: 'text' | 'file'; text?: string; filePath?: string }
+    ) => {
+      return startQrShareServer(payload);
+    }
+  );
+
+  ipcMain.handle('qr:stop-share', async () => {
+    return stopQrShareServer();
+  });
+
+  ipcMain.handle('qr:pick-file', async () => {
+    const targetWin =
+      mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    const opts: Electron.OpenDialogOptions = {
+      title: 'Pilih File untuk Wi-Fi QR Share',
+      properties: ['openFile'],
+    };
+    const result = targetWin
+      ? await dialog.showOpenDialog(targetWin, opts)
+      : await dialog.showOpenDialog(opts);
+    if (result.canceled || result.filePaths.length === 0) return null;
+    const chosen = result.filePaths[0];
+    try {
+      const stat = fs.statSync(chosen);
+      if (!stat.isFile()) return null;
+      return {
+        path: chosen,
+        name: path.basename(chosen),
+        size: stat.size,
+      };
+    } catch {
+      return null;
+    }
+  });
+
+  ipcMain.handle('ruler:open', () => {
+    return openRulerWindow();
+  });
+
+  ipcMain.on('ruler:close', () => {
+    closeRulerWindow();
+  });
+
   ipcMain.on('reset-position', () => {
     repositionWindow();
   });
@@ -3106,33 +4268,42 @@ function registerIpcHandlers() {
   });
 }
 
-app.whenReady().then(() => {
-  if (process.platform === 'win32') {
-    app.setAppUserModelId('com.langkingz.landlord');
-  }
+if (gotTheLock) {
+  app.whenReady().then(() => {
+    if (process.platform === 'win32') {
+      app.setAppUserModelId('com.langkingz.landlord');
+    }
+    if (app.isPackaged) {
+      Menu.setApplicationMenu(null);
+    }
 
-  ensureFirstRunPackagedAutoStartup();
-  registerIpcHandlers();
-  createWindow();
-  createTray();
-  startWindowsBridgeWorker();
-  registerConfiguredShortcuts();
+    ensureFirstRunPackagedAutoStartup();
+    registerIpcHandlers();
+    createWindow();
+    createTray();
+    startWindowsBridgeWorker();
+    registerConfiguredShortcuts();
 
-  powerMonitor.on('on-ac', () => {
-    void sendWorkerCommand('probebat');
+    const probeBatteryGuarded = () => {
+      if (isPollingSystem) return;
+      isPollingSystem = true;
+      void sendWorkerCommand('probebat').finally(() => {
+        isPollingSystem = false;
+      });
+    };
+
+    powerMonitor.on('on-ac', probeBatteryGuarded);
+    powerMonitor.on('on-battery', probeBatteryGuarded);
+
+    const handleDisplayTopologyChanged = () => {
+      repositionWindow();
+      emitDisplaysUpdated();
+    };
+    screen.on('display-metrics-changed', handleDisplayTopologyChanged);
+    screen.on('display-added', handleDisplayTopologyChanged);
+    screen.on('display-removed', handleDisplayTopologyChanged);
   });
-  powerMonitor.on('on-battery', () => {
-    void sendWorkerCommand('probebat');
-  });
-
-  const handleDisplayTopologyChanged = () => {
-    repositionWindow();
-    emitDisplaysUpdated();
-  };
-  screen.on('display-metrics-changed', handleDisplayTopologyChanged);
-  screen.on('display-added', handleDisplayTopologyChanged);
-  screen.on('display-removed', handleDisplayTopologyChanged);
-});
+}
 
 app.on('second-instance', () => {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -3148,11 +4319,19 @@ app.on('will-quit', () => {
 app.on('before-quit', () => {
   stopPolling();
   stopWindowsBridgeWorker();
+  void stopQrShareServer();
+  closeRulerWindow();
+  if (settingsWindow && !settingsWindow.isDestroyed()) {
+    settingsWindow.destroy();
+    settingsWindow = null;
+  }
 });
 
 app.on('window-all-closed', () => {
   stopPolling();
   stopWindowsBridgeWorker();
+  void stopQrShareServer();
+  closeRulerWindow();
   if (process.platform !== 'darwin') {
     app.quit();
   }

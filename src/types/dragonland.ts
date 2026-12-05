@@ -36,6 +36,11 @@ export interface CursorTrackingPayload {
   timestamp: number;
 }
 
+export interface CursorStream {
+  getSnapshot: () => CursorTrackingPayload | null;
+  subscribe: (listener: (payload: CursorTrackingPayload) => void) => () => void;
+}
+
 export interface SystemStatsPayload {
   cpuPercent: number;
   ramUsedGb: number;
@@ -112,9 +117,10 @@ export interface ElectronMediaAPI {
   ) => () => void;
 }
 
-export interface BrightnessState {
+export interface BluetoothState {
   supported: boolean;
-  level: number;
+  enabled: boolean;
+  connectedDevice: string;
 }
 
 export interface ClipboardHistoryItem {
@@ -180,6 +186,31 @@ export interface InstantTranslateEvent {
   text: string;
 }
 
+export interface QrShareRequest {
+  kind: 'text' | 'file';
+  text?: string;
+  filePath?: string;
+}
+
+export interface QrShareSessionResult {
+  ok: boolean;
+  url: string;
+  ip: string;
+  port: number;
+  kind: 'text' | 'file';
+  label: string;
+  sizeBytes?: number;
+  error?: string;
+}
+
+export interface QrPickedFile {
+  path: string;
+  name: string;
+  size: number;
+}
+
+export type AmbientSoundPresetId = 'rain' | 'brown' | 'wind';
+
 export interface DragonlandBridge extends ElectronMediaAPI {
   updateHitRects: (payload: InteractiveRegionsPayload) => void;
   onUiHoverChanged: (callback: (isHovering: boolean) => void) => () => void;
@@ -191,6 +222,8 @@ export interface DragonlandBridge extends ElectronMediaAPI {
   onSystemStats: (
     callback: (stats: SystemStatsPayload) => void
   ) => () => void;
+  setSystemStatsActive: (active: boolean) => void;
+  setAutoHideActive: (hidden: boolean) => void;
   getTelemetry: () => Promise<SystemTelemetryPayload>;
   onTelemetryUpdate: (
     callback: (telemetry: SystemTelemetryPayload) => void
@@ -207,8 +240,10 @@ export interface DragonlandBridge extends ElectronMediaAPI {
     callback: (items: ClipboardHistoryItem[]) => void
   ) => () => void;
   clearClipboardHistory: () => Promise<boolean>;
-  getBrightnessState: () => Promise<BrightnessState>;
-  setBrightnessLevel: (level: number) => Promise<BrightnessState>;
+  getBluetoothState: () => Promise<BluetoothState>;
+  toggleBluetooth: () => Promise<BluetoothState>;
+  toggleWifi: () => Promise<boolean>;
+  openNetworkSettings: () => Promise<boolean>;
   triggerSnippingTool: () => Promise<boolean>;
   openBluetoothSettings: () => Promise<boolean>;
   getPathForFile: (file: File) => string;
@@ -246,6 +281,12 @@ export interface DragonlandBridge extends ElectronMediaAPI {
     text: string,
     targetLang: TranslateLanguageCode
   ) => Promise<TranslateResult>;
+  startQrShare: (payload: QrShareRequest) => Promise<QrShareSessionResult>;
+  stopQrShare: () => Promise<boolean>;
+  pickQrShareFile: () => Promise<QrPickedFile | null>;
+  openRulerOverlay: () => Promise<boolean>;
+  closeRulerOverlay: () => void;
+  onRulerStateChanged: (callback: (active: boolean) => void) => () => void;
   resetPosition: () => void;
   quitApp: () => void;
 }
@@ -277,6 +318,7 @@ export type ThemePresetId =
 export type LayoutMode = 'attached' | 'floating';
 
 export type SectionTabId =
+  | 'quick'
   | 'media'
   | 'calendar'
   | 'prayer'
@@ -286,9 +328,11 @@ export type SectionTabId =
   | 'notes'
   | 'controls'
   | 'shelf'
-  | 'translate';
+  | 'translate'
+  | 'qr'
+  | 'calc';
 
-export type ModuleId = SectionTabId;
+export type ModuleId = Exclude<SectionTabId, 'quick'>;
 
 export interface ModulesPreferences {
   media: boolean;
@@ -301,6 +345,23 @@ export interface ModulesPreferences {
   controls: boolean;
   shelf: boolean;
   translate: boolean;
+  qr: boolean;
+  calc: boolean;
+}
+
+export type QuickTileId =
+  | 'wifi'
+  | 'bluetooth'
+  | 'focus'
+  | 'capture'
+  | 'media';
+
+export interface QuickTilesPreferences {
+  wifi: boolean;
+  bluetooth: boolean;
+  focus: boolean;
+  capture: boolean;
+  media: boolean;
 }
 
 export type AdzanPresetId = 'mishary' | 'makkah' | 'local' | 'custom';
@@ -358,6 +419,7 @@ export interface ThemeSettings {
   adzanCustomPath: string;
   adzanCustomName: string;
   modules: ModulesPreferences;
+  quickTiles: QuickTilesPreferences;
   windowsNotificationsEnabled: boolean;
   showMiniLyricsInIdle: boolean;
   defaultFocusMode: boolean;

@@ -237,7 +237,7 @@ export const SystemSection: React.FC<SystemSectionProps> = ({
           Riwayat real-time
         </span>
         <span className={`text-[9px] tabular-nums ${textSecondary}`}>
-          {windowSeconds}s
+          {windowSeconds * 2}s
         </span>
       </div>
     </div>

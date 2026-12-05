@@ -17,8 +17,17 @@ export function useWindowContext() {
     const api = window.electronAPI ?? window.dragonland;
     if (!api) return;
 
-    void api.getWindowContext().then(setContext);
-    return api.onWindowContextUpdate(setContext);
+    let active = true;
+    void api.getWindowContext().then((initial) => {
+      if (active) setContext(initial);
+    });
+    const unsubscribe = api.onWindowContextUpdate((next) => {
+      if (active) setContext(next);
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   }, []);
 
   return context;

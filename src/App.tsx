@@ -1,5 +1,7 @@
 import React, {
   CSSProperties,
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -9,15 +11,19 @@ import React, {
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   Bell,
+  Calculator,
   CalendarDays,
   ClipboardList,
   Cpu,
   FolderOpen,
   Languages,
+  LayoutGrid,
   Moon,
   MoonStar,
   Music,
   Pin,
+  QrCode,
+  Ruler,
   Settings,
   SlidersHorizontal,
   Square,
@@ -30,23 +36,56 @@ import {
   VolumeX,
   Wifi,
 } from 'lucide-react';
-import { CalendarSection } from './components/CalendarSection';
-import { ClipboardSection } from './components/ClipboardSection';
-import { ControlsSection } from './components/ControlsSection';
 import { DragonBotAvatar } from './components/DragonBotAvatar';
-import { FocusSection } from './components/FocusSection';
-import { MediaSection } from './components/MediaSection';
-import { NotesSection } from './components/NotesSection';
-import { PrayerSection } from './components/PrayerSection';
 import { SatellitePill } from './components/SatellitePills';
-import { ShelfSection } from './components/ShelfSection';
-import { SystemSection } from './components/SystemSection';
-import { TranslateSection } from './components/TranslateSection';
 import {
   AudioWaveformBars,
   CircularBatteryRing,
 } from './components/TelemetryPrimitives';
 import { adzanPlayer } from './utils/adzanAudio';
+import { ambientSoundscape } from './utils/ambientSoundscape';
+
+const CalcSection = lazy(() =>
+  import('./components/CalcSection').then((m) => ({ default: m.CalcSection }))
+);
+const CalendarSection = lazy(() =>
+  import('./components/CalendarSection').then((m) => ({ default: m.CalendarSection }))
+);
+const ClipboardSection = lazy(() =>
+  import('./components/ClipboardSection').then((m) => ({ default: m.ClipboardSection }))
+);
+const ControlsSection = lazy(() =>
+  import('./components/ControlsSection').then((m) => ({ default: m.ControlsSection }))
+);
+const FocusSection = lazy(() =>
+  import('./components/FocusSection').then((m) => ({ default: m.FocusSection }))
+);
+const MediaSection = lazy(() =>
+  import('./components/MediaSection').then((m) => ({ default: m.MediaSection }))
+);
+const NotesSection = lazy(() =>
+  import('./components/NotesSection').then((m) => ({ default: m.NotesSection }))
+);
+const PrayerSection = lazy(() =>
+  import('./components/PrayerSection').then((m) => ({ default: m.PrayerSection }))
+);
+const QrShareSection = lazy(() =>
+  import('./components/QrShareSection').then((m) => ({ default: m.QrShareSection }))
+);
+const QuickTilesSection = lazy(() =>
+  import('./components/QuickTilesSection').then((m) => ({
+    default: m.QuickTilesSection,
+  }))
+);
+const ShelfSection = lazy(() =>
+  import('./components/ShelfSection').then((m) => ({ default: m.ShelfSection }))
+);
+const SystemSection = lazy(() =>
+  import('./components/SystemSection').then((m) => ({ default: m.SystemSection }))
+);
+const TranslateSection = lazy(() =>
+  import('./components/TranslateSection').then((m) => ({ default: m.TranslateSection }))
+);
 import { useAgendaReminders } from './hooks/useAgendaReminders';
 import { useCursorTracking } from './hooks/useCursorTracking';
 import { usePomodoroTimer } from './hooks/usePomodoroTimer';
@@ -94,10 +133,13 @@ const SECTION_TABS: Array<{
     style?: CSSProperties;
   }>;
 }> = [
+  { id: 'quick', label: 'Quick Settings', Icon: LayoutGrid },
   { id: 'media', label: 'Media & Lyrics', Icon: Music },
   { id: 'shelf', label: 'File Shelf', Icon: FolderOpen },
   { id: 'clipboard', label: 'Clipboard', Icon: ClipboardList },
   { id: 'translate', label: 'Translate', Icon: Languages },
+  { id: 'qr', label: 'QR Local Share', Icon: QrCode },
+  { id: 'calc', label: 'Quick Calc', Icon: Calculator },
   { id: 'calendar', label: 'Kalender', Icon: CalendarDays },
   { id: 'prayer', label: 'Sholat', Icon: MoonStar },
   { id: 'focus', label: 'Pomodoro & To-Do', Icon: Timer },
@@ -151,9 +193,39 @@ function sameRect(a: HitRect | null, b: HitRect | null): boolean {
 }
 
 export function App() {
-  const { cursor, idleSeconds } = useCursorTracking();
   const { settings, computed, setModuleEnabled, setTranslateTargetLang } =
     useThemeSettings();
+  const windowContext = useWindowContext();
+
+  const [activeTab, setActiveTab] = useState<SectionTabId>('quick');
+  const [showLyrics, setShowLyrics] = useState(false);
+  const [isHovered, setIsHovered] = useState(false);
+  const [isPinned, setIsPinned] = useState(false);
+  const [isExternalFileDragging, setIsExternalFileDragging] = useState(false);
+  const [isFocusMode, setIsFocusMode] = useState(
+    () => settings.defaultFocusMode
+  );
+
+  const isExpanded = isHovered || isPinned || isExternalFileDragging;
+  const isAutoHideBase =
+    !isExpanded &&
+    settings.autoHideMode !== 'off' &&
+    windowContext.shouldAutoHide;
+  const isSystemTabActive =
+    isExpanded && activeTab === 'system' && !isAutoHideBase;
+  const isMediaTabOpen = isExpanded && activeTab === 'media';
+  const isQuickMediaVisible =
+    isExpanded && activeTab === 'quick' && settings.quickTiles.media;
+  const wantsStandbyLyrics =
+    !isExpanded &&
+    !isAutoHideBase &&
+    !isFocusMode &&
+    settings.showMiniLyricsInIdle;
+  const shouldTrackMediaPosition =
+    !isAutoHideBase &&
+    (isMediaTabOpen || isQuickMediaVisible || wantsStandbyLyrics);
+
+  const { cursorStream, idleSeconds } = useCursorTracking(isAutoHideBase);
 
   const [now, setNow] = useState(() => new Date());
   const agenda = useAgendaReminders(now);
@@ -163,19 +235,26 @@ export function App() {
     now
   );
   const pomodoro = usePomodoroTimer();
-  const media = useWindowsMedia();
+  const media = useWindowsMedia(isAutoHideBase, shouldTrackMediaPosition);
   const sysVolume = useSystemVolume();
-  const sysStats = useSystemStats();
+  const sysStats = useSystemStats(isSystemTabActive);
   const { telemetry, wifiConnectedToast } = useTelemetry();
-  const windowContext = useWindowContext();
-  const lyrics = useSyncedLyrics(media.title, media.artist, media.position);
+  const shouldSyncLyrics =
+    !isAutoHideBase &&
+    media.hasActiveSession &&
+    ((isMediaTabOpen && (showLyrics || settings.autoLyrics)) ||
+      (wantsStandbyLyrics && media.status === 'Playing'));
+  const lyrics = useSyncedLyrics(
+    media.title,
+    media.artist,
+    media.position,
+    shouldSyncLyrics
+  );
 
-  const [activeTab, setActiveTab] = useState<SectionTabId>('media');
-  const [showLyrics, setShowLyrics] = useState(false);
   const [isAdzanPlaying, setIsAdzanPlaying] = useState(false);
+  const [isRulerActive, setIsRulerActive] = useState(false);
   const [clipboardItems, setClipboardItems] = useState<ClipboardHistoryItem[]>([]);
   const [shelfFiles, setShelfFiles] = useState<ShelfFileItem[]>([]);
-  const [isExternalFileDragging, setIsExternalFileDragging] = useState(false);
   const [instantTranslateEvent, setInstantTranslateEvent] =
     useState<InstantTranslateEvent | null>(null);
   const [hoveredDockId, setHoveredDockId] = useState<string | null>(null);
@@ -184,11 +263,6 @@ export function App() {
     primary: string;
     secondary: string;
   } | null>(null);
-  const [isHovered, setIsHovered] = useState(false);
-  const [isPinned, setIsPinned] = useState(false);
-  const [isFocusMode, setIsFocusMode] = useState(
-    () => settings.defaultFocusMode
-  );
   const [topPendingTodo, setTopPendingTodo] = useState<string | null>(
     readFirstPendingTodo
   );
@@ -200,6 +274,7 @@ export function App() {
     useState<WindowsNotificationPayload | null>(null);
   const copiedToastTimerRef = useRef<number | null>(null);
   const windowsNotifTimerRef = useRef<number | null>(null);
+  const rulerOpenTimerRef = useRef<number | null>(null);
   const notifEnabledRef = useRef(settings.windowsNotificationsEnabled);
   const focusModeRef = useRef(isFocusMode);
   notifEnabledRef.current = settings.windowsNotificationsEnabled;
@@ -225,7 +300,6 @@ export function App() {
 
   isPinnedRef.current = isPinned;
 
-  const isExpanded = isHovered || isPinned || isExternalFileDragging;
   const isExpandedRef = useRef(isExpanded);
   isExpandedRef.current = isExpanded;
   const isFloating = computed.isFloating;
@@ -447,13 +521,11 @@ export function App() {
     activeTab,
     isExternalFileDragging,
     settings.modules,
+    settings.quickTiles,
     showLyrics,
     isStandbyPlaying,
     showSatellites,
     visibleSatellites.join(','),
-    telemetry.batteryPercent,
-    telemetry.pingMs,
-    telemetry.networkName,
     wifiConnectedToast,
     windowsNotifToast,
     settings.layoutMode,
@@ -548,13 +620,14 @@ export function App() {
 
   // Sync real-time Adzan playback, Clipboard history & Tray Focus Mode shortcut
   useEffect(() => {
+    let active = true;
     setIsAdzanPlaying(adzanPlayer.isPlaying());
     const unsubAudio = adzanPlayer.subscribe(() => {
       setIsAdzanPlaying(adzanPlayer.isPlaying());
     });
     const api = window.dragonland;
     void api?.getClipboardHistory().then((list) => {
-      if (Array.isArray(list)) setClipboardItems(list);
+      if (active && Array.isArray(list)) setClipboardItems(list);
     });
     const unsubClip = api?.onClipboardUpdated((list) => {
       setClipboardItems(list);
@@ -585,19 +658,61 @@ export function App() {
       setIsFocusMode(false);
       setIsPinned(true);
     });
+    const unsubRuler = api?.onRulerStateChanged((isOpen) => {
+      setIsRulerActive(Boolean(isOpen));
+    });
 
     return () => {
+      active = false;
       unsubAudio();
       unsubClip?.();
       unsubTrayFocus?.();
       unsubToggleNotch?.();
       unsubInstantTranslate?.();
+      unsubRuler?.();
       adzanPlayer.stop();
+      ambientSoundscape.stopImmediate();
     };
   }, [setModuleEnabled]);
 
+  // Ambient Focus Soundscape auto-sync with Pomodoro (runs even when FocusSection is unmounted)
+  const prevPomodoroSyncRef = useRef({
+    isRunning: pomodoro.isRunning,
+    mode: pomodoro.mode,
+    isCompleted: pomodoro.isCompleted,
+  });
+  useEffect(() => {
+    const prev = prevPomodoroSyncRef.current;
+    prevPomodoroSyncRef.current = {
+      isRunning: pomodoro.isRunning,
+      mode: pomodoro.mode,
+      isCompleted: pomodoro.isCompleted,
+    };
+
+    const soundState = ambientSoundscape.getState();
+    if (!soundState.autoSyncPomodoro) return;
+
+    const startedFocus =
+      pomodoro.isRunning &&
+      pomodoro.mode !== 'break' &&
+      (!prev.isRunning || prev.mode === 'break');
+    const enteredBreakOrStopped =
+      (prev.isRunning && !pomodoro.isRunning) ||
+      (pomodoro.mode === 'break' && prev.mode !== 'break') ||
+      (pomodoro.isCompleted && !prev.isCompleted);
+
+    if (startedFocus) {
+      ambientSoundscape.start();
+    } else if (enteredBreakOrStopped && soundState.isPlaying) {
+      ambientSoundscape.fadeOutAndStop(850);
+    }
+  }, [pomodoro.isRunning, pomodoro.mode, pomodoro.isCompleted]);
+
   const visibleTabs = useMemo(
-    () => SECTION_TABS.filter((tab) => settings.modules[tab.id]),
+    () =>
+      SECTION_TABS.filter((tab) =>
+        tab.id === 'quick' ? true : settings.modules[tab.id]
+      ),
     [settings.modules]
   );
 
@@ -674,21 +789,74 @@ export function App() {
     }
   }, [isFocusMode, settings.windowsNotificationsEnabled]);
 
-  // Live digital clock update every second
+  // Pause main-process background polling while Stealth / Auto-Hide is active
   useEffect(() => {
-    const timer = window.setInterval(() => {
-      setNow(new Date());
-    }, 1000);
+    window.dragonland?.setAutoHideActive(isStealthPeek);
+  }, [isStealthPeek]);
+
+  useEffect(() => {
     return () => {
-      window.clearInterval(timer);
+      window.dragonland?.setAutoHideActive(false);
+    };
+  }, []);
+
+  // Clear album tint cache when Media tab closes or session stops
+  useEffect(() => {
+    if (!isExpanded || activeTab !== 'media' || !media.hasActiveSession) {
+      setMediaAuroraColors(null);
+    }
+  }, [isExpanded, activeTab, media.hasActiveSession]);
+
+  // Unmount cleanup for toast timers
+  useEffect(() => {
+    return () => {
       if (copiedToastTimerRef.current !== null) {
         window.clearTimeout(copiedToastTimerRef.current);
       }
       if (windowsNotifTimerRef.current !== null) {
         window.clearTimeout(windowsNotifTimerRef.current);
       }
+      if (rulerOpenTimerRef.current !== null) {
+        window.clearTimeout(rulerOpenTimerRef.current);
+      }
     };
   }, []);
+
+  // Minute-boundary aligned clock update (wakes once per minute; paused in Stealth unless Prayer Adzan is enabled)
+  useEffect(() => {
+    if (isStealthPeek && !settings.prayerEnabled) return;
+
+    let minuteTimer: number | null = null;
+
+    const scheduleNextMinute = () => {
+      const current = new Date();
+      setNow((prev) =>
+        prev.getMinutes() === current.getMinutes() &&
+        prev.getHours() === current.getHours() &&
+        prev.getDate() === current.getDate()
+          ? prev
+          : current
+      );
+      const msUntilNextMinute =
+        (60 - current.getSeconds()) * 1000 - current.getMilliseconds() + 60;
+      minuteTimer = window.setTimeout(
+        scheduleNextMinute,
+        Math.max(1000, msUntilNextMinute)
+      );
+    };
+
+    scheduleNextMinute();
+    return () => {
+      if (minuteTimer !== null) {
+        window.clearTimeout(minuteTimer);
+      }
+    };
+  }, [isStealthPeek, settings.prayerEnabled]);
+
+  const handleClickReminderSatellite = useCallback(() => {
+    setActiveTab(pomodoro.isRunning ? 'focus' : 'calendar');
+    setIsPinned(true);
+  }, [pomodoro.isRunning]);
 
   const handleTogglePin = (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -725,6 +893,26 @@ export function App() {
     window.dragonland?.openSettings();
   };
 
+  const handleToggleRuler = useCallback(
+    (e: React.MouseEvent) => {
+      e.stopPropagation();
+      if (isRulerActive) {
+        window.dragonland?.closeRulerOverlay();
+        return;
+      }
+      setIsPinned(false);
+      setIsHovered(false);
+      if (rulerOpenTimerRef.current !== null) {
+        window.clearTimeout(rulerOpenTimerRef.current);
+      }
+      rulerOpenTimerRef.current = window.setTimeout(() => {
+        rulerOpenTimerRef.current = null;
+        void window.dragonland?.openRulerOverlay();
+      }, 90);
+    },
+    [isRulerActive]
+  );
+
   const handleNotchWheel = useCallback(
     (e: React.WheelEvent) => {
       if (!isHovered && !isExpanded) return;
@@ -751,6 +939,7 @@ export function App() {
   }, []);
 
   const handleCapsuleDragEnter = (e: React.DragEvent) => {
+    if (isExpanded && activeTab === 'qr') return;
     if (!settings.modules.shelf || !hasExternalFileTransfer(e)) return;
     e.preventDefault();
     dragDepthRef.current += 1;
@@ -760,6 +949,7 @@ export function App() {
   };
 
   const handleCapsuleDragOver = (e: React.DragEvent) => {
+    if (isExpanded && activeTab === 'qr') return;
     if (!settings.modules.shelf || !hasExternalFileTransfer(e)) return;
     e.preventDefault();
     if (e.dataTransfer) {
@@ -772,6 +962,7 @@ export function App() {
   };
 
   const handleCapsuleDragLeave = (e: React.DragEvent) => {
+    if (isExpanded && activeTab === 'qr') return;
     if (!settings.modules.shelf || !isExternalFileDragging) return;
     if (
       e.relatedTarget instanceof Node &&
@@ -788,6 +979,7 @@ export function App() {
   };
 
   const handleCapsuleDrop = async (e: React.DragEvent) => {
+    if (isExpanded && activeTab === 'qr') return;
     if (!settings.modules.shelf || !hasExternalFileTransfer(e)) return;
     e.preventDefault();
     e.stopPropagation();
@@ -814,16 +1006,28 @@ export function App() {
   const scale = settings.notchScale;
   const sc = (px: number) => Math.round(px * scale);
   const scaleFs = (px: number) => `${(px * scale).toFixed(1)}px`;
-  const baseDockFitWidth = Math.max(340, visibleTabs.length * 28 + 132);
+  const hasQuickToggles =
+    settings.quickTiles.wifi ||
+    settings.quickTiles.bluetooth ||
+    settings.quickTiles.focus ||
+    settings.quickTiles.capture;
+  const hasQuickTopRow = hasQuickToggles || settings.quickTiles.media;
+  const quickBaseWidth =
+    hasQuickToggles && settings.quickTiles.media ? 436 : 388;
+  const quickBaseHeight = hasQuickTopRow ? 196 : 164;
+
+  const baseDockFitWidth = Math.max(340, visibleTabs.length * 28 + 158);
   const baseExpandedWidth = isExternalFileDragging
     ? 340
-    : activeTab === 'media'
-      ? Math.max(showLyrics ? 492 : 340, baseDockFitWidth)
-      : activeTab === 'translate'
-        ? Math.max(388, baseDockFitWidth)
-        : activeTab === 'focus'
-          ? Math.max(372, baseDockFitWidth)
-          : baseDockFitWidth;
+    : activeTab === 'quick'
+      ? Math.max(quickBaseWidth, baseDockFitWidth)
+      : activeTab === 'media'
+        ? Math.max(showLyrics ? 492 : 340, baseDockFitWidth)
+        : activeTab === 'translate' || activeTab === 'qr' || activeTab === 'calc'
+          ? Math.max(388, baseDockFitWidth)
+          : activeTab === 'focus'
+            ? Math.max(396, baseDockFitWidth)
+            : baseDockFitWidth;
 
   const isChibiCompanionStandby =
     settings.standbyDisplayMode === 'chibi-companion';
@@ -852,13 +1056,21 @@ export function App() {
   const targetHeight = isExpanded
     ? isExternalFileDragging
       ? sc(178)
-      : activeTab === 'media'
-        ? showLyrics
-          ? sc(224)
-          : sc(208)
-        : activeTab === 'prayer'
-          ? sc(260)
-          : sc(244)
+      : activeTab === 'quick'
+        ? sc(quickBaseHeight)
+        : activeTab === 'media'
+          ? showLyrics
+            ? sc(224)
+            : sc(208)
+          : activeTab === 'prayer'
+            ? sc(260)
+            : activeTab === 'focus'
+              ? sc(268)
+              : activeTab === 'calc'
+                ? sc(228)
+                : activeTab === 'qr'
+                  ? sc(238)
+                  : sc(244)
     : isToastOverlayVisible
       ? activeCapsuleToast?.kind === 'notif' ||
         activeCapsuleToast?.kind === 'adzan'
@@ -965,10 +1177,10 @@ export function App() {
   const volumeBarColor = effectiveMuted ? '#EF4444' : computed.accent;
 
   return (
-    /* Outer wrapper stays overflow-visible so shadows, ears, and Settings never clip */
-    <div className="w-full h-full flex flex-col items-center justify-start overflow-visible pointer-events-none">
-      <div className="relative flex flex-col items-center overflow-visible">
-        <div className="relative flex items-start justify-center overflow-visible">
+    /* Root viewport locked with overflow-hidden so transparent Electron canvas never spawns scrollbars */
+    <div className="w-full h-full max-w-[100vw] flex flex-col items-center justify-start overflow-hidden pointer-events-none">
+      <div className="relative flex flex-col items-center">
+        <div className="relative flex items-start justify-center">
           {/* Left Split Satellite Pills */}
           <div
             className="absolute right-full flex items-center justify-end overflow-visible pointer-events-none"
@@ -996,130 +1208,138 @@ export function App() {
                   reminderText={reminderPillText}
                   isPomodoroRunning={pomodoro.isRunning}
                   scale={scale}
-                  onClickReminder={() => {
-                    setActiveTab(pomodoro.isRunning ? 'focus' : 'calendar');
-                    setIsPinned(true);
-                  }}
+                  onClickReminder={handleClickReminderSatellite}
                 />
               ))}
             </AnimatePresence>
           </div>
 
-          {/* Hardware Notch / Floating Capsule */}
+          {/* Outer animated shell holds external Aura & Concave SVG Ears cleanly within 820x420 buffer */}
           <motion.div
-          ref={capsuleRef}
-          role="region"
-          aria-label="System Notch"
-          onWheel={handleNotchWheel}
-          onDragEnter={handleCapsuleDragEnter}
-          onDragOver={handleCapsuleDragOver}
-          onDragLeave={handleCapsuleDragLeave}
-          onDrop={handleCapsuleDrop}
-          onAnimationComplete={syncHitRects}
-          style={{
-            ['--accent-color' as string]: computed.accent,
-            transformOrigin: '50% 0%',
-          }}
-          initial={false}
-          animate={{
-            width: targetWidth,
-            height: targetHeight,
-            marginTop: targetMarginTop,
-            borderTopLeftRadius: topRadius,
-            borderTopRightRadius: topRadius,
-            borderBottomLeftRadius: bottomRadius,
-            borderBottomRightRadius: bottomRadius,
-          }}
-          transition={CAPSULE_SPRING}
-          className="pointer-events-auto relative overflow-visible"
-        >
-          {/* Soft Tight Ambient Aura (z-0, blur-xl hugging notch contours, intensity controlled in Settings) */}
-          {auraColors && (
-            <div
-              aria-hidden="true"
-              className={`pointer-events-none absolute top-0 z-0 overflow-visible ${
-                isExpanded ? '-inset-x-3 -bottom-2.5' : '-inset-x-2.5 -bottom-1.5'
-              }`}
-            >
-              <div
-                className="absolute inset-y-0 left-0 w-[56%] rounded-full blur-xl transition-opacity duration-300"
-                style={{
-                  opacity: computed.auraIntensity,
-                  background: `radial-gradient(ellipse at 32% 55%, ${auraColors.left} 0%, transparent 72%)`,
-                }}
-              />
-              <div
-                className="absolute inset-y-0 right-0 w-[56%] rounded-full blur-xl transition-opacity duration-300"
-                style={{
-                  opacity: computed.auraIntensity,
-                  background: `radial-gradient(ellipse at 68% 55%, ${auraColors.right} 0%, transparent 72%)`,
-                }}
-              />
-            </div>
-          )}
-
-          {/* Opaque Hardware Notch / Floating Capsule Fill Layer (z-10, crisp matte surface) */}
-          <div
-            aria-hidden="true"
-            className={`pointer-events-none absolute inset-0 z-10 ${
-              computed.isGlass ? 'backdrop-blur-md' : ''
-            }`}
-            style={{
-              backgroundColor: computed.background,
-              border: useAttachedShape
-                ? 'none'
-                : `1px solid ${computed.borderColor}`,
-              boxShadow: isStealthPeek ? 'none' : computed.notchStyle.boxShadow,
-              borderTopLeftRadius: 'inherit',
-              borderTopRightRadius: 'inherit',
-              borderBottomLeftRadius: 'inherit',
-              borderBottomRightRadius: 'inherit',
+            initial={false}
+            animate={{
+              width: targetWidth,
+              height: targetHeight,
+              marginTop: targetMarginTop,
             }}
-          />
-
-          {/* Black + Aurora Interior Gradient (Media takes Album Cover tones; other Expanded tabs take soft Theme tones) */}
-          {isExpanded && (
-            <div
-              aria-hidden="true"
-              className="pointer-events-none absolute inset-0 z-[15] transition-all duration-700"
-              style={{
-                borderTopLeftRadius: 'inherit',
-                borderTopRightRadius: 'inherit',
-                borderBottomLeftRadius: 'inherit',
-                borderBottomRightRadius: 'inherit',
-                background:
-                  activeTab === 'media' && mediaAuroraColors
-                    ? `linear-gradient(180deg, rgba(5,5,7,0.45) 0%, rgba(5,5,7,0.12) 45%, rgba(5,5,7,0.65) 100%), radial-gradient(ellipse 85% 75% at 22% 105%, ${mediaAuroraColors.primary} 0%, transparent 72%), radial-gradient(ellipse 75% 70% at 88% 92%, ${mediaAuroraColors.secondary} 0%, transparent 70%)`
-                    : auraColors
-                      ? `radial-gradient(ellipse 80% 65% at 25% 108%, ${auraColors.left} 0%, transparent 72%), radial-gradient(ellipse 80% 65% at 75% 108%, ${auraColors.right} 0%, transparent 72%)`
-                      : undefined,
-                opacity:
-                  activeTab === 'media' && mediaAuroraColors ? 1 : 0.22,
-              }}
-            />
-          )}
-
-          {/* Concave Cubic-Bezier SVG Ears & Matte Open-Top Outline (Attached / Stealth Peek mode) */}
-          {useAttachedShape && (
-            <>
-              {renderEar('left')}
-              {renderEar('right')}
-
+            transition={CAPSULE_SPRING}
+            onAnimationComplete={syncHitRects}
+            style={{
+              ['--accent-color' as string]: computed.accent,
+              transformOrigin: '50% 0%',
+            }}
+            className="relative pointer-events-none"
+          >
+            {/* Soft Tight Ambient Aura (z-0, blur-xl hugging notch contours, intensity controlled in Settings) */}
+            {auraColors && (
               <div
                 aria-hidden="true"
-                className="pointer-events-none absolute inset-x-0 bottom-0 z-10"
+                className={`pointer-events-none absolute top-0 z-0 ${
+                  isExpanded ? '-inset-x-3 -bottom-2.5' : '-inset-x-2.5 -bottom-1.5'
+                }`}
+              >
+                <div
+                  className="absolute inset-y-0 left-0 w-[56%] rounded-full blur-xl transition-opacity duration-300"
+                  style={{
+                    opacity: computed.auraIntensity,
+                    background: `radial-gradient(ellipse at 32% 55%, ${auraColors.left} 0%, transparent 72%)`,
+                  }}
+                />
+                <div
+                  className="absolute inset-y-0 right-0 w-[56%] rounded-full blur-xl transition-opacity duration-300"
+                  style={{
+                    opacity: computed.auraIntensity,
+                    background: `radial-gradient(ellipse at 68% 55%, ${auraColors.right} 0%, transparent 72%)`,
+                  }}
+                />
+              </div>
+            )}
+
+            {/* Concave Cubic-Bezier SVG Ears (Attached / Stealth Peek mode) */}
+            {useAttachedShape && (
+              <>
+                {renderEar('left')}
+                {renderEar('right')}
+              </>
+            )}
+
+            {/* Hardware Notch / Floating Capsule — permanently overflow-hidden across Standby, Spring & Expanded */}
+            <motion.div
+              ref={capsuleRef}
+              role="region"
+              aria-label="System Notch"
+              onWheel={handleNotchWheel}
+              onDragEnter={handleCapsuleDragEnter}
+              onDragOver={handleCapsuleDragOver}
+              onDragLeave={handleCapsuleDragLeave}
+              onDrop={handleCapsuleDrop}
+              initial={false}
+              animate={{
+                borderTopLeftRadius: topRadius,
+                borderTopRightRadius: topRadius,
+                borderBottomLeftRadius: bottomRadius,
+                borderBottomRightRadius: bottomRadius,
+              }}
+              transition={CAPSULE_SPRING}
+              className="pointer-events-auto relative z-10 w-full h-full overflow-hidden"
+            >
+              {/* Opaque Hardware Notch / Floating Capsule Fill Layer (z-10, crisp matte surface) */}
+              <div
+                aria-hidden="true"
+                className={`pointer-events-none absolute inset-0 z-10 ${
+                  computed.isGlass ? 'backdrop-blur-md' : ''
+                }`}
                 style={{
-                  top: bodyRimTop,
-                  borderLeft: `1px solid ${computed.borderColor}`,
-                  borderRight: `1px solid ${computed.borderColor}`,
-                  borderBottom: `1px solid ${computed.borderColor}`,
-                  borderTop: 'none',
+                  backgroundColor: computed.background,
+                  border: useAttachedShape
+                    ? 'none'
+                    : `1px solid ${computed.borderColor}`,
+                  boxShadow: isStealthPeek ? 'none' : computed.notchStyle.boxShadow,
+                  borderTopLeftRadius: 'inherit',
+                  borderTopRightRadius: 'inherit',
                   borderBottomLeftRadius: 'inherit',
                   borderBottomRightRadius: 'inherit',
                 }}
               />
-            </>
-          )}
+
+              {/* Black + Aurora Interior Gradient (Media takes Album Cover tones; other Expanded tabs take soft Theme tones) */}
+              {isExpanded && (
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 z-[15] transition-all duration-700"
+                  style={{
+                    borderTopLeftRadius: 'inherit',
+                    borderTopRightRadius: 'inherit',
+                    borderBottomLeftRadius: 'inherit',
+                    borderBottomRightRadius: 'inherit',
+                    background:
+                      activeTab === 'media' && mediaAuroraColors
+                        ? `linear-gradient(180deg, rgba(5,5,7,0.45) 0%, rgba(5,5,7,0.12) 45%, rgba(5,5,7,0.65) 100%), radial-gradient(ellipse 85% 75% at 22% 105%, ${mediaAuroraColors.primary} 0%, transparent 72%), radial-gradient(ellipse 75% 70% at 88% 92%, ${mediaAuroraColors.secondary} 0%, transparent 70%)`
+                        : auraColors
+                          ? `radial-gradient(ellipse 80% 65% at 25% 108%, ${auraColors.left} 0%, transparent 72%), radial-gradient(ellipse 80% 65% at 75% 108%, ${auraColors.right} 0%, transparent 72%)`
+                          : undefined,
+                    opacity:
+                      activeTab === 'media' && mediaAuroraColors ? 1 : 0.22,
+                  }}
+                />
+              )}
+
+              {/* Matte Open-Top Rim Outline (Attached / Stealth Peek mode) */}
+              {useAttachedShape && (
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-x-0 bottom-0 z-10"
+                  style={{
+                    top: bodyRimTop,
+                    borderLeft: `1px solid ${computed.borderColor}`,
+                    borderRight: `1px solid ${computed.borderColor}`,
+                    borderBottom: `1px solid ${computed.borderColor}`,
+                    borderTop: 'none',
+                    borderBottomLeftRadius: 'inherit',
+                    borderBottomRightRadius: 'inherit',
+                  }}
+                />
+              )}
 
           {/* Inner content frame */}
           <div
@@ -1287,7 +1507,8 @@ export function App() {
                 style={{ gap: sc(10) }}
               >
                 <DragonBotAvatar
-                  cursor={cursor}
+                  cursorStream={cursorStream}
+                  paused={isStealthPeek}
                   idleSeconds={idleSeconds}
                   isHovered={isHovered}
                   isExpanded={false}
@@ -1301,6 +1522,10 @@ export function App() {
                   eyeColor={computed.mascotEyeColor}
                   isLightSurface={computed.isLightSurface}
                   scale={scale}
+                  batteryPercent={telemetry.batteryPercent}
+                  hasBattery={telemetry.hasBattery}
+                  isCharging={telemetry.isCharging}
+                  currentHour={now.getHours()}
                 />
 
                 <div
@@ -1357,7 +1582,8 @@ export function App() {
             {isSlimFocus && (
               <>
                 <DragonBotAvatar
-                  cursor={cursor}
+                  cursorStream={cursorStream}
+                  paused={isStealthPeek}
                   idleSeconds={idleSeconds}
                   isHovered={isHovered}
                   isExpanded={false}
@@ -1371,6 +1597,10 @@ export function App() {
                   eyeColor={computed.mascotEyeColor}
                   isLightSurface={computed.isLightSurface}
                   scale={scale}
+                  batteryPercent={telemetry.batteryPercent}
+                  hasBattery={telemetry.hasBattery}
+                  isCharging={telemetry.isCharging}
+                  currentHour={now.getHours()}
                 />
                 <span
                   className="rounded-full shrink-0"
@@ -1393,7 +1623,8 @@ export function App() {
                   {/* Left Slot: Chibi Dragon Silhouette OR Circular Battery Ring */}
                   {isChibiCompanionStandby ? (
                     <DragonBotAvatar
-                      cursor={cursor}
+                      cursorStream={cursorStream}
+                      paused={isStealthPeek}
                       idleSeconds={idleSeconds}
                       isHovered={isHovered}
                       isExpanded={false}
@@ -1407,6 +1638,10 @@ export function App() {
                       eyeColor={computed.mascotEyeColor}
                       isLightSurface={computed.isLightSurface}
                       scale={scale}
+                      batteryPercent={telemetry.batteryPercent}
+                      hasBattery={telemetry.hasBattery}
+                      isCharging={telemetry.isCharging}
+                      currentHour={now.getHours()}
                     />
                   ) : (
                     <CircularBatteryRing
@@ -1579,7 +1814,8 @@ export function App() {
                     </div>
 
                     <DragonBotAvatar
-                      cursor={cursor}
+                      cursorStream={cursorStream}
+                      paused={isStealthPeek}
                       idleSeconds={idleSeconds}
                       isHovered={isHovered}
                       isExpanded={isExpanded}
@@ -1593,6 +1829,10 @@ export function App() {
                       eyeColor={computed.mascotEyeColor}
                       isLightSurface={computed.isLightSurface}
                       scale={scale}
+                      batteryPercent={telemetry.batteryPercent}
+                      hasBattery={telemetry.hasBattery}
+                      isCharging={telemetry.isCharging}
+                      currentHour={now.getHours()}
                     />
 
                     <div className="flex items-center" style={{ gap: sc(8) }}>
@@ -1618,7 +1858,11 @@ export function App() {
                 <main className="flex-1 min-h-0 w-full flex items-center justify-center overflow-hidden">
                   <div
                     className={`shrink-0 px-5 ${
-                      activeTab === 'media' ? 'pt-3 pb-2' : 'py-2'
+                      activeTab === 'media'
+                        ? 'pt-3 pb-2'
+                        : activeTab === 'quick'
+                          ? 'py-1'
+                          : 'py-2'
                     }`}
                     style={{
                       width: baseExpandedWidth,
@@ -1626,7 +1870,51 @@ export function App() {
                       transformOrigin: 'center center',
                     }}
                   >
+                    <Suspense fallback={<div className="h-[132px]" />}>
                     <AnimatePresence mode="wait" initial={false}>
+                    {activeTab === 'quick' && (
+                      <motion.div
+                        key="tab-quick"
+                        initial={{ opacity: 0 }}
+                        animate={{ opacity: 1 }}
+                        exit={{ opacity: 0 }}
+                        transition={{ duration: 0.14 }}
+                        className="w-full"
+                      >
+                        <QuickTilesSection
+                          quickTiles={settings.quickTiles}
+                          accentColor={computed.accent}
+                          isLightSurface={computed.isLightSurface}
+                          glowMode={computed.glowMode}
+                          telemetry={telemetry}
+                          isFocusMode={isFocusMode}
+                          mediaTitle={media.title}
+                          mediaArtist={media.artist}
+                          mediaSourceApp={media.sourceApp}
+                          mediaHasSession={media.hasActiveSession}
+                          mediaStatus={media.status}
+                          mediaPosition={media.position}
+                          mediaDuration={media.duration}
+                          mediaAlbumArt={media.albumArt}
+                          onToggleFocusMode={handleToggleFocusMode}
+                          onSnippingStart={() => {
+                            setIsPinned(false);
+                            setIsHovered(false);
+                          }}
+                          onPickScreenColor={handlePickScreenColor}
+                          onTogglePlay={media.togglePlay}
+                          onNextTrack={media.nextTrack}
+                          onPrevTrack={media.prevTrack}
+                          onOpenMediaLyrics={() => {
+                            setModuleEnabled('media', true);
+                            setShowLyrics(true);
+                            setActiveTab('media');
+                          }}
+                          onOpenSettings={handleOpenSettings}
+                        />
+                      </motion.div>
+                    )}
+
                     {activeTab === 'media' && (
                       <motion.div
                         key="tab-media"
@@ -1822,6 +2110,7 @@ export function App() {
                             setIsHovered(false);
                           }}
                           onPickScreenColor={handlePickScreenColor}
+                          onToggleRuler={handleToggleRuler}
                         />
                       </motion.div>
                     )}
@@ -1869,6 +2158,38 @@ export function App() {
                       </motion.div>
                     )}
 
+                    {activeTab === 'qr' && settings.modules.qr && (
+                      <motion.div
+                        key="tab-qr"
+                        initial={{ opacity: 0 }}
+                        animate={{ opacity: 1 }}
+                        exit={{ opacity: 0 }}
+                        transition={{ duration: 0.14 }}
+                        className="w-full"
+                      >
+                        <QrShareSection
+                          accentColor={computed.accent}
+                          isLightSurface={computed.isLightSurface}
+                        />
+                      </motion.div>
+                    )}
+
+                    {activeTab === 'calc' && settings.modules.calc && (
+                      <motion.div
+                        key="tab-calc"
+                        initial={{ opacity: 0 }}
+                        animate={{ opacity: 1 }}
+                        exit={{ opacity: 0 }}
+                        transition={{ duration: 0.14 }}
+                        className="w-full"
+                      >
+                        <CalcSection
+                          accentColor={computed.accent}
+                          isLightSurface={computed.isLightSurface}
+                        />
+                      </motion.div>
+                    )}
+
                     {visibleTabs.length === 0 && (
                       <motion.div
                         key="tab-empty"
@@ -1885,6 +2206,7 @@ export function App() {
                       </motion.div>
                     )}
                     </AnimatePresence>
+                    </Suspense>
                   </div>
                 </main>
 
@@ -1923,7 +2245,11 @@ export function App() {
                 {/* Ultra-Clean Centered Floating Glass Dock Pill */}
                 <div
                   className="shrink-0 relative z-30 flex items-center justify-center overflow-visible"
-                  style={{ paddingBottom: sc(8), paddingLeft: sc(12), paddingRight: sc(12) }}
+                  style={{
+                    paddingBottom: sc(activeTab === 'quick' ? 6 : 8),
+                    paddingLeft: sc(12),
+                    paddingRight: sc(12),
+                  }}
                   onClick={(e) => e.stopPropagation()}
                 >
                   <nav
@@ -2016,6 +2342,14 @@ export function App() {
                     {(
                       [
                         {
+                          id: 'util-ruler',
+                          label: isRulerActive ? 'Tutup Ruler' : 'Screen Ruler',
+                          aria: 'Screen Ruler',
+                          active: isRulerActive,
+                          Icon: Ruler,
+                          onClick: handleToggleRuler,
+                        },
+                        {
                           id: 'util-pin',
                           label: isPinned ? 'Lepas Pin' : 'Pin',
                           aria: 'Pin',
@@ -2102,7 +2436,8 @@ export function App() {
               </>
             )}
           </div>
-        </motion.div>
+            </motion.div>
+          </motion.div>
 
           {/* Right Split Satellite Pills */}
           <div
@@ -2131,10 +2466,7 @@ export function App() {
                   reminderText={reminderPillText}
                   isPomodoroRunning={pomodoro.isRunning}
                   scale={scale}
-                  onClickReminder={() => {
-                    setActiveTab(pomodoro.isRunning ? 'focus' : 'calendar');
-                    setIsPinned(true);
-                  }}
+                  onClickReminder={handleClickReminderSatellite}
                 />
               ))}
             </AnimatePresence>

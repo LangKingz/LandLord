@@ -103,9 +103,10 @@ export interface AppUpdateInfo {
   checkedAt: number;
 }
 
-export interface BrightnessState {
+export interface BluetoothState {
   supported: boolean;
-  level: number;
+  enabled: boolean;
+  connectedDevice: string;
 }
 
 export interface ClipboardHistoryItem {
@@ -237,6 +238,14 @@ const dragonlandApi = {
     };
   },
 
+  setSystemStatsActive: (active: boolean): void => {
+    ipcRenderer.send('system:set-monitoring', Boolean(active));
+  },
+
+  setAutoHideActive: (hidden: boolean): void => {
+    ipcRenderer.send('notch:stealth-state', Boolean(hidden));
+  },
+
   getTelemetry: (): Promise<SystemTelemetryPayload> => {
     return ipcRenderer.invoke('telemetry:get-state');
   },
@@ -313,12 +322,20 @@ const dragonlandApi = {
     return ipcRenderer.invoke('clipboard:clear');
   },
 
-  getBrightnessState: (): Promise<BrightnessState> => {
-    return ipcRenderer.invoke('system:get-brightness');
+  getBluetoothState: (): Promise<BluetoothState> => {
+    return ipcRenderer.invoke('system:get-bluetooth');
   },
 
-  setBrightnessLevel: (level: number): Promise<BrightnessState> => {
-    return ipcRenderer.invoke('system:set-brightness', level);
+  toggleBluetooth: (): Promise<BluetoothState> => {
+    return ipcRenderer.invoke('system:toggle-bluetooth');
+  },
+
+  toggleWifi: (): Promise<boolean> => {
+    return ipcRenderer.invoke('system:toggle-wifi');
+  },
+
+  openNetworkSettings: (): Promise<boolean> => {
+    return ipcRenderer.invoke('system:open-network');
   },
 
   triggerSnippingTool: (): Promise<boolean> => {
@@ -478,6 +495,44 @@ const dragonlandApi = {
 
   translateText: (text: string, targetLang: string): Promise<unknown> => {
     return ipcRenderer.invoke('translate:text', text, targetLang);
+  },
+
+  startQrShare: (payload: {
+    kind: 'text' | 'file';
+    text?: string;
+    filePath?: string;
+  }): Promise<unknown> => {
+    return ipcRenderer.invoke('qr:start-share', payload);
+  },
+
+  stopQrShare: (): Promise<boolean> => {
+    return ipcRenderer.invoke('qr:stop-share');
+  },
+
+  pickQrShareFile: (): Promise<{
+    path: string;
+    name: string;
+    size: number;
+  } | null> => {
+    return ipcRenderer.invoke('qr:pick-file');
+  },
+
+  openRulerOverlay: (): Promise<boolean> => {
+    return ipcRenderer.invoke('ruler:open');
+  },
+
+  closeRulerOverlay: (): void => {
+    ipcRenderer.send('ruler:close');
+  },
+
+  onRulerStateChanged: (callback: (active: boolean) => void): (() => void) => {
+    const listener = (_event: IpcRendererEvent, active: boolean) => {
+      callback(active);
+    };
+    ipcRenderer.on('ruler:state-changed', listener);
+    return () => {
+      ipcRenderer.removeListener('ruler:state-changed', listener);
+    };
   },
 
   resetPosition: (): void => {

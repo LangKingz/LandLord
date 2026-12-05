@@ -1,11 +1,12 @@
-import React, { useEffect, useId, useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useId, useRef, useState } from 'react';
 import {
   AnimatePresence,
   motion,
   useMotionValue,
   useSpring,
+  useTransform,
 } from 'framer-motion';
-import { CursorTrackingPayload } from '../types/dragonland';
+import { CursorStream, CursorTrackingPayload } from '../types/dragonland';
 
 type AvatarPhase = 'tracking' | 'idle-relaxed' | 'drowsy' | 'sleep';
 type WakeStage = 'none' | 'opening' | 'happy' | 'settling';
@@ -18,7 +19,9 @@ const EASTER_EGG_SEQUENCE: Exclude<EasterEggId, 'none'>[] = [
 ];
 
 interface DragonBotAvatarProps {
-  cursor: CursorTrackingPayload | null;
+  cursor?: CursorTrackingPayload | null;
+  cursorStream?: CursorStream;
+  paused?: boolean;
   idleSeconds: number;
   isHovered: boolean;
   isExpanded: boolean;
@@ -33,6 +36,10 @@ interface DragonBotAvatarProps {
   eyeColor?: string;
   isLightSurface?: boolean;
   scale?: number;
+  batteryPercent?: number;
+  hasBattery?: boolean;
+  isCharging?: boolean;
+  currentHour?: number;
 }
 
 const EYE_SPRING = { stiffness: 300, damping: 26, mass: 0.55 };
@@ -53,8 +60,10 @@ const CHIBI_DRAGON_HEAD_PATH =
   'C 16.2 8.3 14.6 4.8 15.7 3.4 ' +
   'C 18.2 2.4 21.6 4.8 22.8 9.4 Z';
 
-export const DragonBotAvatar: React.FC<DragonBotAvatarProps> = ({
-  cursor,
+const DragonBotAvatarInner: React.FC<DragonBotAvatarProps> = ({
+  cursor = null,
+  cursorStream,
+  paused = false,
   idleSeconds,
   isHovered,
   isExpanded,
@@ -69,27 +78,65 @@ export const DragonBotAvatar: React.FC<DragonBotAvatarProps> = ({
   eyeColor = '#FFFFFF',
   isLightSurface = false,
   scale = 1,
+  batteryPercent = 100,
+  hasBattery = false,
+  isCharging = true,
+  currentHour = 12,
 }) => {
   const uid = useId().replace(/:/g, '');
   const rimGradId = `chibi-dragon-rim-${uid}`;
   const eyeGlowId = `chibi-dragon-eye-glow-${uid}`;
 
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const svgRectRef = useRef<{
+    left: number;
+    top: number;
+    right: number;
+    bottom: number;
+    cx: number;
+    cy: number;
+  } | null>(null);
+  const lastRectMeasuredAtRef = useRef(0);
+
   const [isBlinking, setIsBlinking] = useState(false);
   const [wakeStage, setWakeStage] = useState<WakeStage>('none');
   const [easterEgg, setEasterEgg] = useState<EasterEggId>('none');
+  const [isLocalHovered, setIsLocalHovered] = useState(false);
+  const [isGreetHopping, setIsGreetHopping] = useState(false);
+  const [isPettingHappy, setIsPettingHappy] = useState(false);
+  const [isChargeSparkle, setIsChargeSparkle] = useState(false);
+  const [isYawning, setIsYawning] = useState(false);
+
   const prevWasSleepingRef = useRef(false);
+  const prevChargingRef = useRef<boolean | null>(null);
   const wakeTimersRef = useRef<number[]>([]);
   const clickTimestampsRef = useRef<number[]>([]);
   const eggIndexRef = useRef(0);
   const eggTimerRef = useRef<number | null>(null);
+  const greetTimerRef = useRef<number | null>(null);
+  const petHoldTimerRef = useRef<number | null>(null);
+  const chargeSparkleTimerRef = useRef<number | null>(null);
+  const yawnTimersRef = useRef<number[]>([]);
+
+  // Zero-re-render petting tracker refs (updated directly from cursorStream)
+  const petLastXRef = useRef<number | null>(null);
+  const petDirRef = useRef<number>(0);
+  const petReversalsRef = useRef<number>(0);
+  const petAccumulatedMsRef = useRef<number>(0);
+  const petLastMoveAtRef = useRef<number>(0);
+  const isPettingHappyRef = useRef(false);
+  isPettingHappyRef.current = isPettingHappy;
 
   const targetX = useMotionValue(0);
   const targetY = useMotionValue(0);
   const gazeX = useSpring(targetX, EYE_SPRING);
   const gazeY = useSpring(targetY, EYE_SPRING);
+  const headParallaxX = useTransform(gazeX, [-2.8, 2.8], [-0.75, 0.75]);
 
-  const isInteracting = isHovered || isExpanded || isVolumeActive;
+  const isLowBattery = hasBattery && batteryPercent < 20 && !isCharging;
+  const isLateNight = currentHour >= 22 || currentHour < 5;
+  const isInteracting =
+    isHovered || isLocalHovered || isExpanded || isVolumeActive || isPettingHappy || isGreetHopping;
   const isWakingUp = wakeStage !== 'none';
 
   let phase: AvatarPhase = 'tracking';
@@ -116,11 +163,96 @@ export const DragonBotAvatar: React.FC<DragonBotAvatarProps> = ({
   useEffect(() => {
     return () => {
       clearWakeTimers();
+      for (const id of yawnTimersRef.current) {
+        window.clearTimeout(id);
+      }
+      yawnTimersRef.current = [];
       if (eggTimerRef.current !== null) {
         window.clearTimeout(eggTimerRef.current);
       }
+      if (greetTimerRef.current !== null) {
+        window.clearTimeout(greetTimerRef.current);
+      }
+      if (petHoldTimerRef.current !== null) {
+        window.clearTimeout(petHoldTimerRef.current);
+      }
+      if (chargeSparkleTimerRef.current !== null) {
+        window.clearTimeout(chargeSparkleTimerRef.current);
+      }
     };
   }, []);
+
+  // Sparkle reaction the instant laptop charger is plugged in
+  useEffect(() => {
+    if (!hasBattery) {
+      prevChargingRef.current = isCharging;
+      return;
+    }
+    if (prevChargingRef.current === false && isCharging) {
+      setIsChargeSparkle(true);
+      if (chargeSparkleTimerRef.current !== null) {
+        window.clearTimeout(chargeSparkleTimerRef.current);
+      }
+      chargeSparkleTimerRef.current = window.setTimeout(() => {
+        setIsChargeSparkle(false);
+        chargeSparkleTimerRef.current = null;
+      }, 2400);
+    }
+    prevChargingRef.current = isCharging;
+  }, [hasBattery, isCharging]);
+
+  // Occasional gentle late-night yawn (after 22:00 while idle & awake)
+  useEffect(() => {
+    const clearYawns = () => {
+      for (const id of yawnTimersRef.current) {
+        window.clearTimeout(id);
+      }
+      yawnTimersRef.current = [];
+    };
+
+    if (
+      paused ||
+      !isLateNight ||
+      isMuted ||
+      isSlim ||
+      isActuallySleeping ||
+      isPlaying ||
+      isPettingHappy ||
+      isGreetHopping
+    ) {
+      clearYawns();
+      setIsYawning(false);
+      return;
+    }
+
+    const scheduleYawn = () => {
+      const waitMs = 16000 + Math.random() * 12000;
+      const startId = window.setTimeout(() => {
+        setIsYawning(true);
+        const endId = window.setTimeout(() => {
+          setIsYawning(false);
+          scheduleYawn();
+        }, 1450);
+        yawnTimersRef.current.push(endId);
+      }, waitMs);
+      yawnTimersRef.current.push(startId);
+    };
+
+    scheduleYawn();
+    return () => {
+      clearYawns();
+      setIsYawning(false);
+    };
+  }, [
+    paused,
+    isLateNight,
+    isMuted,
+    isSlim,
+    isActuallySleeping,
+    isPlaying,
+    isPettingHappy,
+    isGreetHopping,
+  ]);
 
   const handleAvatarClick = (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -131,6 +263,12 @@ export const DragonBotAvatar: React.FC<DragonBotAvatarProps> = ({
 
     if (recent.length >= 4) {
       clickTimestampsRef.current = [];
+      if (greetTimerRef.current !== null) {
+        window.clearTimeout(greetTimerRef.current);
+        greetTimerRef.current = null;
+      }
+      setIsGreetHopping(false);
+
       const chosen =
         EASTER_EGG_SEQUENCE[eggIndexRef.current % EASTER_EGG_SEQUENCE.length];
       eggIndexRef.current =
@@ -144,7 +282,18 @@ export const DragonBotAvatar: React.FC<DragonBotAvatarProps> = ({
         setEasterEgg('none');
         eggTimerRef.current = null;
       }, 3200);
+      return;
     }
+
+    // Single click: cute mini greeting hop + friendly wave
+    setIsGreetHopping(true);
+    if (greetTimerRef.current !== null) {
+      window.clearTimeout(greetTimerRef.current);
+    }
+    greetTimerRef.current = window.setTimeout(() => {
+      setIsGreetHopping(false);
+      greetTimerRef.current = null;
+    }, 820);
   };
 
   // Wake-up wave transition (~1.8s) whenever sleeping mascot wakes up on hover or cursor movement
@@ -177,9 +326,138 @@ export const DragonBotAvatar: React.FC<DragonBotAvatarProps> = ({
     }
   }, [isActuallySleeping, isMuted, targetX, targetY]);
 
-  // Cursor eye-tracking (active only when eyeTrackingEnabled is ON and not sleeping/chill)
+  const refreshSvgCenter = useCallback((force = false) => {
+    if (!svgRef.current) return;
+    const now = performance.now();
+    if (!force && svgRectRef.current && now - lastRectMeasuredAtRef.current < 500) {
+      return;
+    }
+    const rect = svgRef.current.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      svgRectRef.current = {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+        cx: rect.left + rect.width / 2,
+        cy: rect.top + rect.height / 2,
+      };
+      lastRectMeasuredAtRef.current = now;
+    }
+  }, []);
+
   useEffect(() => {
-    if (isMuted || phase === 'sleep') {
+    if (paused) return;
+    const rafId = window.requestAnimationFrame(() => refreshSvgCenter(true));
+    const settleTimer = window.setTimeout(() => refreshSvgCenter(true), 320);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.clearTimeout(settleTimer);
+    };
+  }, [paused, isExpanded, isSlim, isHovered, isVolumeActive, scale, refreshSvgCenter]);
+
+  const resetPettingCounters = useCallback(() => {
+    petLastXRef.current = null;
+    petDirRef.current = 0;
+    petReversalsRef.current = 0;
+    petAccumulatedMsRef.current = 0;
+    petLastMoveAtRef.current = 0;
+  }, []);
+
+  const processHeadPetting = useCallback(
+    (localCursorX: number, localCursorY: number) => {
+      const box = svgRectRef.current;
+      if (!box) return;
+
+      const overHead =
+        localCursorX >= box.left - 14 &&
+        localCursorX <= box.right + 14 &&
+        localCursorY >= box.top - 12 &&
+        localCursorY <= box.bottom + 8;
+
+      if (!overHead) {
+        resetPettingCounters();
+        return;
+      }
+
+      const now = performance.now();
+      if (petLastMoveAtRef.current > 0 && now - petLastMoveAtRef.current > 650) {
+        resetPettingCounters();
+      }
+
+      if (petLastXRef.current === null) {
+        petLastXRef.current = localCursorX;
+        petLastMoveAtRef.current = now;
+        return;
+      }
+
+      const deltaX = localCursorX - petLastXRef.current;
+      const absDx = Math.abs(deltaX);
+
+      // Gentle back-and-forth rubbing motion over head
+      if (absDx >= 3 && absDx <= 72) {
+        const dir = deltaX > 0 ? 1 : -1;
+        if (petDirRef.current !== 0 && dir !== petDirRef.current) {
+          petReversalsRef.current += 1;
+        }
+        petDirRef.current = dir;
+        petLastXRef.current = localCursorX;
+
+        const dt = Math.min(180, Math.max(16, now - petLastMoveAtRef.current));
+        petAccumulatedMsRef.current += dt;
+        petLastMoveAtRef.current = now;
+
+        if (
+          petAccumulatedMsRef.current >= 1200 &&
+          petReversalsRef.current >= 2
+        ) {
+          if (!isPettingHappyRef.current) {
+            setIsPettingHappy(true);
+          }
+          if (petHoldTimerRef.current !== null) {
+            window.clearTimeout(petHoldTimerRef.current);
+          }
+          petHoldTimerRef.current = window.setTimeout(() => {
+            setIsPettingHappy(false);
+            resetPettingCounters();
+            petHoldTimerRef.current = null;
+          }, 1450);
+        }
+      } else if (absDx > 72) {
+        // Sudden fast swipe resets petting
+        resetPettingCounters();
+      }
+    },
+    [resetPettingCounters]
+  );
+
+  const updateGazeMotion = useCallback(
+    (payload: CursorTrackingPayload | null) => {
+      if (!payload || !svgRef.current) return;
+
+      refreshSvgCenter(false);
+      const box = svgRectRef.current;
+      if (!box) return;
+
+      const localX = payload.cursorX - payload.windowX;
+      const localY = payload.cursorY - payload.windowY;
+      processHeadPetting(localX, localY);
+
+      const eyeCenterX = payload.windowX + box.cx;
+      const eyeCenterY = payload.windowY + box.cy;
+
+      const dx = payload.cursorX - eyeCenterX;
+      const dy = payload.cursorY - eyeCenterY;
+
+      targetX.set(Math.tanh(dx / 250) * 2.8);
+      targetY.set(dy < 0 ? Math.tanh(dy / 50) * 1.3 : Math.tanh(dy / 400) * 1.9);
+    },
+    [targetX, targetY, refreshSvgCenter, processHeadPetting]
+  );
+
+  // Cursor eye-tracking driven directly via MotionValue subscription (zero React re-renders)
+  useEffect(() => {
+    if (paused || isMuted || phase === 'sleep') {
       targetX.set(0);
       targetY.set(0);
       return;
@@ -195,18 +473,20 @@ export const DragonBotAvatar: React.FC<DragonBotAvatarProps> = ({
       return;
     }
 
-    if (!cursor || !svgRef.current) return;
+    if (cursorStream) {
+      const initial = cursorStream.getSnapshot();
+      if (initial) {
+        updateGazeMotion(initial);
+      }
+      return cursorStream.subscribe(updateGazeMotion);
+    }
 
-    const rect = svgRef.current.getBoundingClientRect();
-    const eyeCenterX = cursor.windowX + rect.left + rect.width / 2;
-    const eyeCenterY = cursor.windowY + rect.top + rect.height / 2;
-
-    const dx = cursor.cursorX - eyeCenterX;
-    const dy = cursor.cursorY - eyeCenterY;
-
-    targetX.set(Math.tanh(dx / 250) * 2.8);
-    targetY.set(dy < 0 ? Math.tanh(dy / 50) * 1.3 : Math.tanh(dy / 400) * 1.9);
+    if (cursor) {
+      updateGazeMotion(cursor);
+    }
   }, [
+    paused,
+    cursorStream,
     cursor,
     phase,
     isMuted,
@@ -216,6 +496,7 @@ export const DragonBotAvatar: React.FC<DragonBotAvatarProps> = ({
     scale,
     targetX,
     targetY,
+    updateGazeMotion,
   ]);
 
   // Chill mode (Eye-Tracking OFF) OR Casual idle glances (10-30s)
@@ -223,7 +504,7 @@ export const DragonBotAvatar: React.FC<DragonBotAvatarProps> = ({
     const isChillMode = !eyeTrackingEnabled && phase !== 'sleep' && phase !== 'drowsy';
     const isIdleGlance = phase === 'idle-relaxed' && !isPlaying;
 
-    if (isMuted || (!isChillMode && !isIdleGlance)) {
+    if (paused || isMuted || (!isChillMode && !isIdleGlance)) {
       return;
     }
 
@@ -288,11 +569,11 @@ export const DragonBotAvatar: React.FC<DragonBotAvatarProps> = ({
       if (actionTimer) window.clearTimeout(actionTimer);
       if (recenterTimer) window.clearTimeout(recenterTimer);
     };
-  }, [phase, isMuted, isPlaying, eyeTrackingEnabled, targetX, targetY]);
+  }, [paused, phase, isMuted, isPlaying, eyeTrackingEnabled, targetX, targetY]);
 
-  // Natural auto-blinking every 3-5 seconds
+  // Natural auto-blinking (slower & heavier when drowsy or battery < 20%)
   useEffect(() => {
-    if (isMuted || phase === 'sleep') {
+    if (paused || isMuted || phase === 'sleep') {
       setIsBlinking(false);
       return;
     }
@@ -301,11 +582,13 @@ export const DragonBotAvatar: React.FC<DragonBotAvatarProps> = ({
     let reopenTimer: number | undefined;
 
     const scheduleBlink = () => {
-      const isDrowsyNow = phase === 'drowsy';
-      const intervalMs = isDrowsyNow
-        ? 4500 + Math.random() * 1800
-        : 3000 + Math.random() * 2000;
-      const blinkMs = isDrowsyNow ? 200 : 110;
+      const isSlowBlink = phase === 'drowsy' || isLowBattery;
+      const intervalMs = isLowBattery
+        ? 4800 + Math.random() * 2000
+        : isSlowBlink
+          ? 4500 + Math.random() * 1800
+          : 3000 + Math.random() * 2000;
+      const blinkMs = isLowBattery ? 220 : isSlowBlink ? 200 : 110;
 
       blinkTimer = window.setTimeout(() => {
         setIsBlinking(true);
@@ -321,24 +604,67 @@ export const DragonBotAvatar: React.FC<DragonBotAvatarProps> = ({
       if (blinkTimer) window.clearTimeout(blinkTimer);
       if (reopenTimer) window.clearTimeout(reopenTimer);
     };
-  }, [isMuted, phase]);
+  }, [paused, isMuted, phase, isLowBattery]);
 
-  const isSparkleEgg = easterEgg === 'sparkle-hop' && !isMuted && !isSlim;
-  const isShadesEgg = easterEgg === 'shades' && !isMuted && !isSlim;
-  const isFlameEgg = easterEgg === 'aurora-flame' && !isMuted && !isSlim;
-  const isActive = isInteracting || isWakingUp || easterEgg !== 'none';
-  const isSleeping = isActuallySleeping && !isWakingUp && easterEgg === 'none';
-  const isDrowsy = phase === 'drowsy' && !isMuted && !isActive && !isCelebrating;
-  const isMusicBouncing = isPlaying && !isMuted && !isSleeping && !isSlim;
-  const showDynamicHeadset = isPlaying && !isMuted && !isSleeping;
+  const isSparkleEgg =
+    !paused &&
+    (easterEgg === 'sparkle-hop' || isChargeSparkle) &&
+    !isMuted &&
+    !isSlim;
+  const isShadesEgg = !paused && easterEgg === 'shades' && !isMuted && !isSlim;
+  const isFlameEgg = !paused && easterEgg === 'aurora-flame' && !isMuted && !isSlim;
+  const isActive = !paused && (isInteracting || isWakingUp || easterEgg !== 'none' || isChargeSparkle);
+  const isSleeping = !paused && isActuallySleeping && !isWakingUp && easterEgg === 'none' && !isChargeSparkle;
+  const isHoverAlert = !paused && (isLocalHovered || isHovered) && !isSleeping && !isMuted;
+  const isDrowsy =
+    !paused &&
+    (phase === 'drowsy' || isLowBattery) &&
+    !isMuted &&
+    !isPettingHappy &&
+    !isGreetHopping &&
+    !isChargeSparkle &&
+    !isCelebrating &&
+    easterEgg === 'none';
+  const isMusicBouncing =
+    !paused &&
+    isPlaying &&
+    !isMuted &&
+    !isSleeping &&
+    !isSlim &&
+    !isPettingHappy &&
+    !isGreetHopping;
+  const showDynamicHeadset = !paused && isPlaying && !isMuted && !isSleeping;
+  const showNightCap =
+    !paused &&
+    isLateNight &&
+    !isPlaying &&
+    !isSlim &&
+    !isLocalHovered &&
+    !isPettingHappy &&
+    !isGreetHopping &&
+    !isChargeSparkle &&
+    easterEgg === 'none';
+  const showYawnMouth =
+    !paused &&
+    isYawning &&
+    !isMuted &&
+    !isSleeping &&
+    !isSlim &&
+    !isPettingHappy &&
+    !isGreetHopping &&
+    easterEgg === 'none';
   const isHappySquint =
-    (isCelebrating || wakeStage === 'happy') &&
+    (isCelebrating ||
+      wakeStage === 'happy' ||
+      isPettingHappy ||
+      isGreetHopping) &&
     !isMuted &&
     !isSleeping &&
     !isSlim &&
     !isSparkleEgg;
   const isWakeOpening = wakeStage === 'opening' && !isMuted && !isSleeping;
-  const showWakePaw = isWakingUp && !isMuted && !isSleeping && !isSlim;
+  const showWakePaw =
+    (isWakingUp || isGreetHopping) && !isMuted && !isSleeping && !isSlim;
   const showOvalEyes =
     !isMuted && !isSleeping && !isHappySquint && !isSparkleEgg;
 
@@ -356,30 +682,71 @@ export const DragonBotAvatar: React.FC<DragonBotAvatarProps> = ({
   return (
     <motion.div
       onClick={handleAvatarClick}
+      onMouseEnter={() => {
+        setIsLocalHovered(true);
+        refreshSvgCenter(true);
+      }}
+      onMouseLeave={() => {
+        setIsLocalHovered(false);
+        resetPettingCounters();
+      }}
+      onMouseMove={(e) => {
+        if (!paused) {
+          refreshSvgCenter(false);
+          processHeadPetting(e.clientX, e.clientY);
+        }
+      }}
       className="relative flex items-center justify-center shrink-0 select-none cursor-pointer"
+      style={{ x: paused ? 0 : headParallaxX }}
       animate={{
-        scale: isSparkleEgg ? 1.12 : isWakingUp ? 1.1 : isActive ? 1.04 : 1,
+        scale: isSparkleEgg
+          ? 1.12
+          : isGreetHopping
+            ? 1.1
+            : isWakingUp
+              ? 1.1
+              : isActive
+                ? 1.04
+                : 1,
+        scaleY: isPettingHappy ? [1, 0.92, 1.06, 1] : 1,
         y: isSparkleEgg
           ? [0, -6, 0, -4, 0]
-          : isWakingUp
-            ? [0, -2, 0]
-            : isMusicBouncing
-              ? [0, -1.9, 0, -0.9, 0]
-              : 0,
-        rotate: isMusicBouncing ? [-1.8, 1.8, -1.8] : 0,
+          : isGreetHopping
+            ? [0, -5.5, 0, -2, 0]
+            : isPettingHappy
+              ? [0, -1.8, 0]
+              : isWakingUp
+                ? [0, -2, 0]
+                : isMusicBouncing
+                  ? [0, -2.1, 0, -1, 0]
+                  : 0,
+        rotate: showYawnMouth
+          ? [0, -3.5, 0]
+          : isMusicBouncing
+            ? [-2.1, 2.1, -2.1]
+            : 0,
       }}
       transition={{
         scale: { type: 'spring', stiffness: 400, damping: 24 },
+        scaleY: isPettingHappy
+          ? { duration: 0.72, repeat: Infinity, ease: 'easeInOut' }
+          : { duration: 0.18 },
         y: isSparkleEgg
           ? { duration: 0.78, repeat: Infinity, ease: 'easeInOut' }
-          : isWakingUp
-            ? { duration: 0.3, ease: 'easeOut' }
-            : isMusicBouncing
-              ? { duration: 0.96, repeat: Infinity, ease: 'easeInOut' }
-              : { duration: 0.2 },
-        rotate: isMusicBouncing
-          ? { duration: 1.92, repeat: Infinity, ease: 'easeInOut' }
-          : { duration: 0.2 },
+          : isGreetHopping
+            ? { duration: 0.65, ease: 'easeOut' }
+            : isPettingHappy
+              ? { duration: 0.72, repeat: Infinity, ease: 'easeInOut' }
+              : isWakingUp
+                ? { duration: 0.3, ease: 'easeOut' }
+                : isMusicBouncing
+                  ? { duration: 0.94, repeat: Infinity, ease: 'easeInOut' }
+                  : { duration: 0.2 },
+        rotate: showYawnMouth
+          ? { duration: 1.35, ease: 'easeInOut' }
+          : isMusicBouncing
+            ? { duration: 1.88, repeat: Infinity, ease: 'easeInOut' }
+            : { duration: 0.2 },
       }}
     >
       <svg
@@ -509,14 +876,65 @@ export const DragonBotAvatar: React.FC<DragonBotAvatarProps> = ({
           )}
         </AnimatePresence>
 
-        {/* Dark Obsidian Chibi Dragon Silhouette + Thin Gradient Rim */}
-        <path
-          d={CHIBI_DRAGON_HEAD_PATH}
-          fill="#070709"
-          stroke={`url(#${rimGradId})`}
-          strokeWidth={1.15}
-          strokeLinejoin="round"
-        />
+        {/* Dark Obsidian Chibi Dragon Silhouette + Subtle Hover Ear/Horn Perk */}
+        <motion.g
+          style={{ transformOrigin: '30px 27px' }}
+          animate={{
+            scaleY: isHoverAlert ? 1.06 : 1,
+            y: isHoverAlert ? -0.9 : 0,
+          }}
+          transition={{ type: 'spring', stiffness: 420, damping: 20 }}
+        >
+          <path
+            d={CHIBI_DRAGON_HEAD_PATH}
+            fill="#070709"
+            stroke={`url(#${rimGradId})`}
+            strokeWidth={1.15}
+            strokeLinejoin="round"
+          />
+        </motion.g>
+
+        {/* Late-Night Mini Sleeping Cap (after 22:00 while idle) */}
+        <AnimatePresence>
+          {showNightCap && (
+            <motion.g
+              key="chibi-night-cap"
+              style={{ transformOrigin: '30px 10px' }}
+              initial={{ opacity: 0, y: -4, scale: 0.7 }}
+              animate={{
+                opacity: 1,
+                y: 0,
+                scale: 1,
+                rotate: isSleeping ? [-2, 3, -2] : 0,
+              }}
+              exit={{ opacity: 0, y: -4, scale: 0.7 }}
+              transition={{
+                opacity: { duration: 0.22 },
+                y: { type: 'spring', stiffness: 320, damping: 22 },
+                rotate: isSleeping
+                  ? { duration: 3.4, repeat: Infinity, ease: 'easeInOut' }
+                  : { duration: 0.2 },
+              }}
+            >
+              <path
+                d="M 19.5 10.6 C 24 1.5, 36.5 1.8, 44.5 7.4 C 39.2 6.4, 35.4 7.6, 39.6 10.4 Z"
+                fill="#1E1B4B"
+                stroke="#818CF8"
+                strokeWidth={0.85}
+                strokeLinejoin="round"
+              />
+              <rect
+                x={18.8}
+                y={8.9}
+                width={22.2}
+                height={2.6}
+                rx={1.3}
+                fill="#E0E7FF"
+              />
+              <circle cx={45.2} cy={7.8} r={2.2} fill="#F8FAFC" />
+            </motion.g>
+          )}
+        </AnimatePresence>
 
         {/* Pair of Expressive Pure White Glowing Eyes */}
         {[22.6, 37.4].map((cx) => (
@@ -535,11 +953,13 @@ export const DragonBotAvatar: React.FC<DragonBotAvatarProps> = ({
                     ? [0.16, 0.74, 1.06]
                     : isBlinking
                       ? 0.08
-                      : isDrowsy
-                        ? 0.52
-                        : isActive
-                          ? 1.08
-                          : 1,
+                      : showYawnMouth
+                        ? 0.34
+                        : isDrowsy
+                          ? 0.46
+                          : isActive
+                            ? 1.08
+                            : 1,
                 scaleX: isActive ? 1.04 : 1,
               }}
               transition={{
@@ -842,6 +1262,97 @@ export const DragonBotAvatar: React.FC<DragonBotAvatarProps> = ({
           )}
         </AnimatePresence>
 
+        {/* Tiny Late-Night Yawn Mouth */}
+        <AnimatePresence>
+          {showYawnMouth && (
+            <motion.ellipse
+              key="chibi-yawn-mouth"
+              cx={30}
+              cy={27.3}
+              rx={2.2}
+              ry={2.7}
+              fill="#F472B6"
+              stroke="rgba(255,255,255,0.28)"
+              strokeWidth={0.55}
+              style={{ transformOrigin: '30px 27.3px' }}
+              initial={{ opacity: 0, scaleY: 0.15, scaleX: 0.5 }}
+              animate={{
+                opacity: [0, 0.95, 0.95, 0],
+                scaleY: [0.15, 1.15, 1.05, 0.15],
+                scaleX: [0.5, 1, 0.95, 0.5],
+              }}
+              exit={{ opacity: 0, scaleY: 0.1 }}
+              transition={{ duration: 1.38, ease: 'easeInOut' }}
+            />
+          )}
+        </AnimatePresence>
+
+        {/* Cursor Petting Joy Hearts & Sparkles */}
+        <AnimatePresence>
+          {isPettingHappy && !isSlim && (
+            <motion.g key="chibi-pet-hearts">
+              <motion.text
+                x={11}
+                y={9}
+                fontSize="6.5"
+                fill="#FB7185"
+                initial={{ opacity: 0, y: 4, scale: 0.6 }}
+                animate={{
+                  opacity: [0, 1, 0],
+                  y: [4, -4, -9],
+                  scale: [0.7, 1.1, 0.85],
+                }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 1.15, repeat: Infinity, ease: 'easeOut' }}
+              >
+                ♥
+              </motion.text>
+              <motion.text
+                x={44}
+                y={8}
+                fontSize="6"
+                fill="#FDE047"
+                initial={{ opacity: 0, y: 3, scale: 0.6 }}
+                animate={{
+                  opacity: [0, 1, 0],
+                  y: [3, -5, -10],
+                  scale: [0.7, 1.15, 0.8],
+                }}
+                exit={{ opacity: 0 }}
+                transition={{
+                  duration: 1.15,
+                  repeat: Infinity,
+                  delay: 0.35,
+                  ease: 'easeOut',
+                }}
+              >
+                ✦
+              </motion.text>
+              <motion.text
+                x={28}
+                y={4}
+                fontSize="5.5"
+                fill={accentColor}
+                initial={{ opacity: 0, y: 3, scale: 0.6 }}
+                animate={{
+                  opacity: [0, 1, 0],
+                  y: [3, -6, -11],
+                  scale: [0.65, 1.1, 0.8],
+                }}
+                exit={{ opacity: 0 }}
+                transition={{
+                  duration: 1.25,
+                  repeat: Infinity,
+                  delay: 0.6,
+                  ease: 'easeOut',
+                }}
+              >
+                ♥
+              </motion.text>
+            </motion.g>
+          )}
+        </AnimatePresence>
+
         {/* Floating "z" when Deep Asleep */}
         <AnimatePresence>
           {isSleeping && !isSlim && (
@@ -871,3 +1382,5 @@ export const DragonBotAvatar: React.FC<DragonBotAvatarProps> = ({
     </motion.div>
   );
 };
+
+export const DragonBotAvatar = memo(DragonBotAvatarInner);

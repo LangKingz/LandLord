@@ -143,6 +143,10 @@ export const TranslateSection: React.FC<TranslateSectionProps> = ({
 
   useEffect(() => {
     return () => {
+      reqSeqRef.current++;
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+      }
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
       }

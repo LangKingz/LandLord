@@ -1,14 +1,24 @@
 import React, { useEffect, useState } from 'react';
 import {
   Check,
+  CloudRain,
   Moon,
   Pause,
   Play,
   Plus,
   RotateCcw,
   Trash2,
+  Volume2,
+  VolumeX,
+  Waves,
+  Wind,
 } from 'lucide-react';
-import { PomodoroMode, TodoItem } from '../types/dragonland';
+import { AmbientSoundPresetId, PomodoroMode, TodoItem } from '../types/dragonland';
+import {
+  AMBIENT_PRESET_OPTIONS,
+  ambientSoundscape,
+  AmbientSoundscapeState,
+} from '../utils/ambientSoundscape';
 
 const TODOS_STORAGE_KEY = 'dragonland_todos_v1';
 
@@ -74,6 +84,16 @@ export const FocusSection: React.FC<FocusSectionProps> = ({
   const [todos, setTodos] = useState<TodoItem[]>(loadTodos);
   const [newTask, setNewTask] = useState('');
   const [customDraft, setCustomDraft] = useState(() => String(customMinutes));
+  const [soundscape, setSoundscape] = useState<AmbientSoundscapeState>(() =>
+    ambientSoundscape.getState()
+  );
+
+  useEffect(() => {
+    setSoundscape(ambientSoundscape.getState());
+    return ambientSoundscape.subscribe(() => {
+      setSoundscape(ambientSoundscape.getState());
+    });
+  }, []);
 
   useEffect(() => {
     setCustomDraft(String(customMinutes));
@@ -150,10 +170,24 @@ export const FocusSection: React.FC<FocusSectionProps> = ({
     { id: 'break', label: '5m Break' },
   ];
 
+  const presetIcons: Record<
+    AmbientSoundPresetId,
+    React.ComponentType<{ className?: string; strokeWidth?: number }>
+  > = {
+    rain: CloudRain,
+    brown: Waves,
+    wind: Wind,
+  };
+
+  const soundVolPct = Math.round(((soundscape.volume - 0.05) / 0.95) * 100);
+
   return (
     <div
-      className="grid grid-cols-[1.06fr_1fr] gap-3 w-full min-w-0 items-stretch"
+      className="flex flex-col gap-2 w-full min-w-0"
       onClick={(e) => e.stopPropagation()}
+    >
+    <div
+      className="grid grid-cols-[1.06fr_1fr] gap-3 w-full min-w-0 items-stretch"
     >
       {/* Left: Pomodoro Timer */}
       <div className="flex flex-col justify-between gap-2 min-w-0">
@@ -418,6 +452,128 @@ export const FocusSection: React.FC<FocusSectionProps> = ({
             <Plus strokeWidth={2} className="w-4 h-4" />
           </button>
         </form>
+      </div>
+    </div>
+
+      {/* Zero-File Web Audio Ambient Soundscape Strip */}
+      <div
+        className={`pt-2 border-t flex items-center justify-between gap-2 min-w-0 ${divideBorder}`}
+      >
+        <div className="flex items-center gap-1 min-w-0">
+          <button
+            type="button"
+            onClick={() => ambientSoundscape.toggle()}
+            title={
+              soundscape.isPlaying
+                ? 'Hentikan Ambient Soundscape'
+                : 'Putar Ambient Soundscape'
+            }
+            aria-label={
+              soundscape.isPlaying
+                ? 'Stop ambient sound'
+                : 'Play ambient sound'
+            }
+            className={`w-6 h-6 rounded-lg flex items-center justify-center border cursor-pointer transition-colors shrink-0 ${
+              isLightSurface
+                ? 'border-slate-900/12 bg-slate-900/[0.04] text-slate-700 hover:bg-slate-900/[0.08]'
+                : 'border-white/10 bg-white/[0.04] text-zinc-300 hover:bg-white/[0.09]'
+            }`}
+            style={
+              soundscape.isPlaying
+                ? {
+                    borderColor: accentColor,
+                    backgroundColor: `${accentColor}22`,
+                    color: accentColor,
+                  }
+                : undefined
+            }
+          >
+            {soundscape.isPlaying ? (
+              <Volume2 strokeWidth={1.9} className="w-3 h-3" />
+            ) : (
+              <VolumeX strokeWidth={1.8} className="w-3 h-3 opacity-70" />
+            )}
+          </button>
+
+          <div className="flex items-center gap-1">
+            {AMBIENT_PRESET_OPTIONS.map((opt) => {
+              const Icon = presetIcons[opt.id];
+              const active = soundscape.preset === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => ambientSoundscape.setPreset(opt.id)}
+                  title={`${opt.label} (${opt.subtitle})`}
+                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[9px] font-medium cursor-pointer transition-colors ${
+                    active
+                      ? isLightSurface
+                        ? 'text-slate-900'
+                        : 'text-white'
+                      : isLightSurface
+                        ? 'border-transparent text-slate-500 hover:text-slate-900'
+                        : 'border-transparent text-zinc-400 hover:text-zinc-200'
+                  }`}
+                  style={
+                    active
+                      ? {
+                          borderColor: `${accentColor}66`,
+                          backgroundColor: `${accentColor}1E`,
+                          color: accentColor,
+                        }
+                      : undefined
+                  }
+                >
+                  <Icon strokeWidth={1.8} className="w-2.5 h-2.5 shrink-0" />
+                  <span>{opt.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          <input
+            type="range"
+            min={0.05}
+            max={1}
+            step={0.05}
+            value={soundscape.volume}
+            onChange={(e) => ambientSoundscape.setVolume(Number(e.target.value))}
+            aria-label="Ambient soundscape volume"
+            title={`Volume ${Math.round(soundscape.volume * 100)}%`}
+            className="dragonland-slider w-14"
+            style={{
+              background: `linear-gradient(to right, ${accentColor} 0%, ${accentColor} ${soundVolPct}%, rgba(113,113,122,0.32) ${soundVolPct}%, rgba(113,113,122,0.32) 100%)`,
+            }}
+          />
+
+          <button
+            type="button"
+            onClick={() =>
+              ambientSoundscape.setAutoSyncPomodoro(!soundscape.autoSyncPomodoro)
+            }
+            title="Auto-play saat Pomodoro mulai & Auto-fade saat istirahat"
+            className={`px-1.5 py-0.5 rounded-md border text-[8.5px] font-medium cursor-pointer transition-colors whitespace-nowrap ${
+              soundscape.autoSyncPomodoro
+                ? ''
+                : isLightSurface
+                  ? 'border-slate-900/10 text-slate-500 hover:text-slate-800'
+                  : 'border-white/10 text-zinc-500 hover:text-zinc-300'
+            }`}
+            style={
+              soundscape.autoSyncPomodoro
+                ? {
+                    borderColor: `${accentColor}55`,
+                    backgroundColor: `${accentColor}18`,
+                    color: accentColor,
+                  }
+                : undefined
+            }
+          >
+            Auto
+          </button>
+        </div>
       </div>
     </div>
   );

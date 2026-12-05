@@ -1,6 +1,9 @@
-import React, { CSSProperties, useEffect, useRef, useState } from 'react';
+import React, { CSSProperties, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Bluetooth,
+  Calculator,
   CalendarDays,
+  Camera,
   Check,
   ClipboardList,
   Compass,
@@ -13,14 +16,17 @@ import {
   Ghost,
   Keyboard,
   Languages,
+  LayoutGrid,
   LayoutTemplate,
   Minus,
   Monitor,
+  Moon,
   MoonStar,
   Music,
   Palette,
   Plus,
   Power,
+  QrCode,
   Radio,
   RefreshCw,
   RotateCcw,
@@ -31,6 +37,7 @@ import {
   StickyNote,
   Timer,
   Volume2,
+  Wifi,
   X,
 } from 'lucide-react';
 import { DragonBotAvatar } from './components/DragonBotAvatar';
@@ -47,10 +54,13 @@ import {
 import {
   AppUpdateInfo,
   AutoHideMode,
+  CursorStream,
+  CursorTrackingPayload,
   DisplayOption,
   DualToneGlowId,
   MascotEyeColorMode,
   ModuleId,
+  QuickTileId,
   SatelliteId,
   ShortcutActionId,
   ShortcutStatusItem,
@@ -71,12 +81,50 @@ const SIDEBAR_ITEMS: Array<{
   Icon: React.ComponentType<{ className?: string; strokeWidth?: number }>;
 }> = [
   { id: 'general', label: 'General & Startup', Icon: LayoutTemplate },
-  { id: 'modules', label: 'Modules & Tabs', Icon: SlidersHorizontal },
+  { id: 'modules', label: 'Modules & Tiles', Icon: SlidersHorizontal },
   { id: 'appearance', label: 'Appearance & Aura', Icon: Palette },
   { id: 'mascot', label: 'Mascot', Icon: Ghost },
   { id: 'prayer', label: 'Prayer & Reminder', Icon: MoonStar },
   { id: 'satellites', label: 'Satellites', Icon: Radio },
   { id: 'updates', label: 'Updates & Brand', Icon: Download },
+];
+
+const QUICK_TILE_CONTROLS: Array<{
+  id: QuickTileId;
+  label: string;
+  desc: string;
+  Icon: React.ComponentType<{ className?: string; strokeWidth?: number }>;
+}> = [
+  {
+    id: 'wifi',
+    label: 'Wi-Fi Tile',
+    desc: 'Status SSID & toggle cepat jaringan',
+    Icon: Wifi,
+  },
+  {
+    id: 'bluetooth',
+    label: 'Bluetooth Tile',
+    desc: 'Status BT, nama TWS & toggle cepat',
+    Icon: Bluetooth,
+  },
+  {
+    id: 'focus',
+    label: 'Focus Mode Tile',
+    desc: 'Toggle instan Focus / Jangan Ganggu',
+    Icon: Moon,
+  },
+  {
+    id: 'capture',
+    label: 'Screenshot / Eyedropper',
+    desc: 'Tangkap layar & ambil kode HEX',
+    Icon: Camera,
+  },
+  {
+    id: 'media',
+    label: 'Mini Media Card',
+    desc: 'Cover album, kontrol lagu & buka lirik',
+    Icon: Music,
+  },
 ];
 
 const MODULE_CONTROLS: Array<{
@@ -126,7 +174,7 @@ const MODULE_CONTROLS: Array<{
   {
     id: 'controls',
     label: 'System Quick Controls',
-    desc: 'Slider brightness, Snipping Tool, Mute Audio, Bluetooth & Color Picker',
+    desc: 'Snipping Tool, Mute Audio, Bluetooth, Screen Ruler & Color Picker',
     Icon: SlidersHorizontal,
   },
   {
@@ -146,6 +194,20 @@ const MODULE_CONTROLS: Array<{
     label: 'Kalender & Agenda',
     desc: 'Kalender mingguan mini dan pengingat agenda terjadwal',
     Icon: CalendarDays,
+  },
+  {
+    id: 'qr',
+    label: 'QR Local Share',
+    desc: 'Kirim teks, tautan, atau file ke HP via QR Wi-Fi lokal (server on-demand)',
+    badge: 'Opsional',
+    Icon: QrCode,
+  },
+  {
+    id: 'calc',
+    label: 'Quick Calculator & Converter',
+    desc: 'Kalkulator instan, persen, konversi unit CSS (px/rem/vw) & kurs mata uang',
+    badge: 'Opsional',
+    Icon: Calculator,
   },
 ];
 
@@ -208,6 +270,7 @@ export function SettingsApp() {
     setSatelliteEnabled,
     setPrayerEnabled,
     setModuleEnabled,
+    setQuickTileEnabled,
     setPrayerCity,
     setAdzanAudioEnabled,
     setAdzanVolume,
@@ -242,10 +305,33 @@ export function SettingsApp() {
   const [previewMusicPlaying, setPreviewMusicPlaying] = useState(true);
   const [previewSleeping, setPreviewSleeping] = useState(false);
   const sleepPreviewTimerRef = useRef<number | null>(null);
-  const [previewMouse, setPreviewMouse] = useState<{
-    x: number;
-    y: number;
-  } | null>(null);
+  const previewCursorRef = useRef<CursorTrackingPayload | null>(null);
+  const previewCursorListenersRef = useRef<
+    Set<(payload: CursorTrackingPayload) => void>
+  >(new Set());
+
+  const previewCursorStream = useMemo<CursorStream>(
+    () => ({
+      getSnapshot: () => previewCursorRef.current,
+      subscribe: (listener) => {
+        previewCursorListenersRef.current.add(listener);
+        if (previewCursorRef.current) {
+          listener(previewCursorRef.current);
+        }
+        return () => {
+          previewCursorListenersRef.current.delete(listener);
+        };
+      },
+    }),
+    []
+  );
+
+  const pushPreviewCursor = (payload: CursorTrackingPayload) => {
+    previewCursorRef.current = payload;
+    for (const listener of previewCursorListenersRef.current) {
+      listener(payload);
+    }
+  };
 
   useEffect(() => {
     setCityDraft(settings.prayerCity);
@@ -254,18 +340,26 @@ export function SettingsApp() {
   useEffect(() => {
     const api = window.dragonland;
     if (!api) return;
-    void api.getAppVersion().then(setAppVersion);
-    void api.getAutoStart().then(setAutoStartEnabled);
+    let active = true;
+    void api.getAppVersion().then((v) => {
+      if (active) setAppVersion(v);
+    });
+    void api.getAutoStart().then((enabled) => {
+      if (active) setAutoStartEnabled(enabled);
+    });
     void api.getShortcutStatuses().then((list) => {
-      if (Array.isArray(list)) setShortcutStatuses(list);
+      if (active && Array.isArray(list)) setShortcutStatuses(list);
     });
     void api.getDisplays().then((payload) => {
-      if (payload?.displays) setDisplays(payload.displays);
+      if (active && payload?.displays) setDisplays(payload.displays);
     });
     const unsubDisplays = api.onDisplaysUpdated((payload) => {
-      if (payload?.displays) setDisplays(payload.displays);
+      if (active && payload?.displays) setDisplays(payload.displays);
     });
-    return unsubDisplays;
+    return () => {
+      active = false;
+      unsubDisplays();
+    };
   }, []);
 
   useEffect(() => {
@@ -1005,17 +1099,81 @@ export function SettingsApp() {
           )}
 
           {activeTab === 'modules' && (
-            <div className="space-y-4">
+            <div className="space-y-5">
               <div>
                 <h2 className="text-[14px] font-semibold text-white">
-                  Modules &amp; Tabs
+                  Modules &amp; Tiles
                 </h2>
                 <p className="text-[11px] text-zinc-500 mt-0.5">
-                  Aktifkan atau sembunyikan tab fitur di Bottom Dock notch sesuai alur kerja Anda.
+                  Pilih Quick Settings Tiles utama ala Android dan modul tab lanjutan di dock notch.
                 </p>
               </div>
 
-              <div className="space-y-2">
+              {/* Android Quick Settings Bento Tiles Toggles */}
+              <div className="space-y-2.5">
+                <div className="flex items-center gap-1.5">
+                  <LayoutGrid
+                    strokeWidth={1.8}
+                    className="w-3.5 h-3.5"
+                    style={{ color: accent }}
+                  />
+                  <h3 className="text-[11.5px] font-semibold text-zinc-200">
+                    Quick Settings Tiles (Halaman Utama Notch)
+                  </h3>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  {QUICK_TILE_CONTROLS.map((tile) => {
+                    const enabled = settings.quickTiles[tile.id];
+                    const TileIcon = tile.Icon;
+                    return (
+                      <button
+                        key={tile.id}
+                        type="button"
+                        onClick={() => setQuickTileEnabled(tile.id, !enabled)}
+                        className="rounded-xl border border-white/[0.08] bg-white/[0.025] hover:bg-white/[0.045] p-2.5 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer"
+                        style={
+                          enabled ? { borderColor: `${accent}55` } : undefined
+                        }
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div
+                            className="w-7 h-7 rounded-lg flex items-center justify-center border border-white/[0.07] bg-white/[0.03] shrink-0"
+                            style={
+                              enabled
+                                ? {
+                                    color: accent,
+                                    borderColor: `${accent}44`,
+                                    backgroundColor: `${accent}14`,
+                                  }
+                                : { color: '#71717A' }
+                            }
+                          >
+                            <TileIcon strokeWidth={1.75} className="w-3.5 h-3.5" />
+                          </div>
+                          <div className="min-w-0">
+                            <span className="block text-[11px] font-medium text-zinc-100 truncate">
+                              {tile.label}
+                            </span>
+                            <span className="block text-[9.5px] text-zinc-500 truncate mt-0.5">
+                              {tile.desc}
+                            </span>
+                          </div>
+                        </div>
+                        <TogglePill checked={enabled} accentColor={accent} />
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Bottom Dock Advanced Modules */}
+              <div className="space-y-2.5 pt-2 border-t border-white/[0.07]">
+                <h3 className="text-[11.5px] font-semibold text-zinc-200">
+                  Modul Tab Lanjutan (Bottom Dock)
+                </h3>
+
+                <div className="space-y-2">
                 {MODULE_CONTROLS.map((mod) => {
                   const enabled = settings.modules[mod.id];
                   const ModIcon = mod.Icon;
@@ -1066,6 +1224,7 @@ export function SettingsApp() {
                     </button>
                   );
                 })}
+                </div>
               </div>
             </div>
           )}
@@ -1306,13 +1465,32 @@ export function SettingsApp() {
               {/* Interactive Live Preview Stage */}
               <div
                 onMouseMove={(e) => {
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  setPreviewMouse({
-                    x: e.clientX - rect.left,
-                    y: e.clientY - rect.top,
+                  pushPreviewCursor({
+                    cursorX: e.clientX,
+                    cursorY: e.clientY,
+                    windowX: 0,
+                    windowY: 0,
+                    windowWidth: 500,
+                    windowHeight: 144,
+                    screenWidth: 1920,
+                    screenHeight: 1080,
+                    timestamp: 0,
                   });
                 }}
-                onMouseLeave={() => setPreviewMouse(null)}
+                onMouseLeave={(e) => {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  pushPreviewCursor({
+                    cursorX: rect.left + rect.width / 2,
+                    cursorY: rect.top + rect.height / 2,
+                    windowX: 0,
+                    windowY: 0,
+                    windowWidth: 500,
+                    windowHeight: 144,
+                    screenWidth: 1920,
+                    screenHeight: 1080,
+                    timestamp: 0,
+                  });
+                }}
                 className="relative rounded-2xl border border-white/[0.08] bg-[#050507] h-36 flex flex-col items-center justify-center overflow-hidden"
               >
                 {computed.auraColors && (
@@ -1327,21 +1505,7 @@ export function SettingsApp() {
                 )}
                 <div className="relative z-10 flex items-center gap-3 px-6 py-2.5 rounded-full bg-[#050507] border border-white/[0.08]">
                   <DragonBotAvatar
-                    cursor={
-                      previewMouse
-                        ? {
-                            cursorX: previewMouse.x,
-                            cursorY: previewMouse.y,
-                            windowX: 0,
-                            windowY: 0,
-                            windowWidth: 500,
-                            windowHeight: 144,
-                            screenWidth: 1920,
-                            screenHeight: 1080,
-                            timestamp: 0,
-                          }
-                        : null
-                    }
+                    cursorStream={previewCursorStream}
                     idleSeconds={previewSleeping ? 65 : 0}
                     isHovered={!previewSleeping}
                     isExpanded={false}
@@ -1352,6 +1516,7 @@ export function SettingsApp() {
                     accentColor={accent}
                     eyeColor={computed.mascotEyeColor}
                     scale={1.35}
+                    currentHour={new Date().getHours()}
                   />
                   <div className="text-left">
                     <p className="text-[11px] font-medium text-white">
@@ -1365,7 +1530,7 @@ export function SettingsApp() {
                     </p>
                     <p className="text-[9.5px] text-zinc-500">
                       {settings.mascotEyeTracking
-                        ? 'Arahkan kursor di kotak ini untuk mencoba lirikan mata.'
+                        ? 'Elus kepala 1,2 dtk, klik 1x sapa, atau klik 4x cepat untuk Easter Egg.'
                         : 'Mata menatap tenang ke depan dengan lirikan halus sesekali.'}
                     </p>
                   </div>

@@ -3,8 +3,21 @@ import { CachedLyrics, LyricLine, LyricsMode } from '../types/dragonland';
 
 const LYRICS_CACHE_KEY = 'dragonland_lyrics_cache_v1';
 const MAX_CACHE_ENTRIES = 40;
+const MAX_MEMORY_LYRICS_ENTRIES = 3;
 
 const memoryCache = new Map<string, CachedLyrics>();
+
+function setBoundedMemoryCache(key: string, value: CachedLyrics) {
+  if (memoryCache.has(key)) {
+    memoryCache.delete(key);
+  }
+  while (memoryCache.size >= MAX_MEMORY_LYRICS_ENTRIES) {
+    const oldestKey = memoryCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    memoryCache.delete(oldestKey);
+  }
+  memoryCache.set(key, value);
+}
 
 function loadLocalCache(): Record<string, CachedLyrics> {
   try {
@@ -18,7 +31,7 @@ function loadLocalCache(): Record<string, CachedLyrics> {
 }
 
 function saveToCache(key: string, value: CachedLyrics) {
-  memoryCache.set(key, value);
+  setBoundedMemoryCache(key, value);
   try {
     const current = loadLocalCache();
     current[key] = value;
@@ -39,7 +52,7 @@ function getFromCache(key: string): CachedLyrics | null {
 
   const local = loadLocalCache()[key];
   if (local) {
-    memoryCache.set(key, local);
+    setBoundedMemoryCache(key, local);
     return local;
   }
   return null;
@@ -226,7 +239,8 @@ async function fetchLrcLib(
 export function useSyncedLyrics(
   title: string,
   artist: string,
-  positionSec: number
+  positionSec: number,
+  enabled = true
 ) {
   const [lyrics, setLyrics] = useState<CachedLyrics>({
     mode: 'none',
@@ -239,7 +253,16 @@ export function useSyncedLyrics(
   useEffect(() => {
     const cleaned = sanitizeMediaMetadata(title, artist);
     if (!cleaned.title) {
-      setLyrics({ mode: 'none', synced: [], plain: [], fetchedAt: 0 });
+      setLyrics((prev) =>
+        prev.mode === 'none' && prev.synced.length === 0 && prev.plain.length === 0
+          ? prev
+          : { mode: 'none', synced: [], plain: [], fetchedAt: 0 }
+      );
+      setIsLoading(false);
+      return;
+    }
+
+    if (!enabled) {
       setIsLoading(false);
       return;
     }
@@ -269,10 +292,10 @@ export function useSyncedLyrics(
       });
 
     return () => controller.abort();
-  }, [title, artist]);
+  }, [title, artist, enabled]);
 
   const activeIndex = useMemo(() => {
-    if (lyrics.mode !== 'synced' || lyrics.synced.length === 0) return -1;
+    if (!enabled || lyrics.mode !== 'synced' || lyrics.synced.length === 0) return -1;
     const t = positionSec + 0.18;
     let found = -1;
     for (let i = 0; i < lyrics.synced.length; i++) {
@@ -283,13 +306,13 @@ export function useSyncedLyrics(
       }
     }
     return found;
-  }, [lyrics, positionSec]);
+  }, [enabled, lyrics, positionSec]);
 
   const activeLyricText = useMemo(() => {
-    if (lyrics.mode !== 'synced' || lyrics.synced.length === 0) return '';
+    if (!enabled || lyrics.mode !== 'synced' || lyrics.synced.length === 0) return '';
     if (activeIndex < 0) return lyrics.synced[0]?.text ?? '';
     return lyrics.synced[activeIndex]?.text ?? '';
-  }, [lyrics, activeIndex]);
+  }, [enabled, lyrics, activeIndex]);
 
   const mode: LyricsMode = lyrics.mode;
 

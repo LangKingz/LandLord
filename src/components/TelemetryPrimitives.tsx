@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { memo } from 'react';
 import { motion } from 'framer-motion';
 
 interface CircularBatteryRingProps {
@@ -11,7 +11,7 @@ interface CircularBatteryRingProps {
   showPercentTooltip?: boolean;
 }
 
-export const CircularBatteryRing: React.FC<CircularBatteryRingProps> = ({
+export const CircularBatteryRing: React.FC<CircularBatteryRingProps> = memo(({
   percent,
   hasBattery,
   isCharging = false,
@@ -86,7 +86,7 @@ export const CircularBatteryRing: React.FC<CircularBatteryRingProps> = ({
       )}
     </span>
   );
-};
+});
 
 const WAVEFORM_5_BARS = [
   { heights: ['30%', '88%', '42%', '74%', '30%'], duration: 0.72, delay: 0 },
@@ -105,7 +105,7 @@ interface AudioWaveformBarsProps {
   gap?: number;
 }
 
-export const AudioWaveformBars: React.FC<AudioWaveformBarsProps> = ({
+export const AudioWaveformBars: React.FC<AudioWaveformBarsProps> = memo(({
   isPlaying,
   isMuted = false,
   color = '#FFFFFF',
@@ -145,4 +145,4 @@ export const AudioWaveformBars: React.FC<AudioWaveformBarsProps> = ({
       ))}
     </div>
   );
-};
+});

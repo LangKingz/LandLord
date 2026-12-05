@@ -31,13 +31,16 @@ export function useSystemVolume() {
     const api = window.electronAPI ?? window.dragonland;
     if (!api) return;
 
+    let active = true;
     void api.getVolumeState().then((initial) => {
+      if (!active) return;
       initializedRef.current = true;
       latestVolumeRef.current = initial;
       setVolumeState(initial);
     });
 
     const unsubscribe = api.onVolumeUpdate((next) => {
+      if (!active) return;
       const prev = latestVolumeRef.current;
       const changed =
         prev.level !== next.level || prev.isMuted !== next.isMuted;
@@ -56,6 +59,7 @@ export function useSystemVolume() {
     });
 
     return () => {
+      active = false;
       unsubscribe();
       if (hudTimerRef.current) window.clearTimeout(hudTimerRef.current);
     };

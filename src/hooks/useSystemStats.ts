@@ -11,16 +11,19 @@ const INITIAL_STATS: SystemStatsPayload = {
   timestamp: Date.now(),
 };
 
-export function useSystemStats() {
+export function useSystemStats(enabled = true) {
   const [stats, setStats] = useState<SystemStatsPayload>(INITIAL_STATS);
   const [cpuHistory, setCpuHistory] = useState<number[]>([]);
   const [ramHistory, setRamHistory] = useState<number[]>([]);
 
   useEffect(() => {
     const api = window.dragonland;
-    if (!api) return;
+    api?.setSystemStatsActive?.(enabled);
+    if (!enabled || !api) return;
 
+    let active = true;
     const pushSample = (next: SystemStatsPayload) => {
+      if (!active) return;
       setStats(next);
       const cpuVal = Math.max(0, Math.min(100, next.cpuPercent));
       const ramVal = Math.max(0, Math.min(100, next.ramPercent));
@@ -29,8 +32,13 @@ export function useSystemStats() {
     };
 
     void api.getSystemStats().then(pushSample);
-    return api.onSystemStats(pushSample);
-  }, []);
+    const unsubscribe = api.onSystemStats(pushSample);
+    return () => {
+      active = false;
+      unsubscribe();
+      api.setSystemStatsActive?.(false);
+    };
+  }, [enabled]);
 
   return {
     stats,

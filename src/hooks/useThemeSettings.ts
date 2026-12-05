@@ -8,6 +8,8 @@ import {
   MascotEyeColorMode,
   ModuleId,
   ModulesPreferences,
+  QuickTileId,
+  QuickTilesPreferences,
   SatelliteId,
   ShortcutActionId,
   ShortcutConfig,
@@ -84,6 +86,15 @@ export const DEFAULT_THEME_SETTINGS: ThemeSettings = {
     controls: false,
     shelf: true,
     translate: true,
+    qr: false,
+    calc: false,
+  },
+  quickTiles: {
+    wifi: true,
+    bluetooth: true,
+    focus: true,
+    capture: true,
+    media: true,
   },
   windowsNotificationsEnabled: true,
   showMiniLyricsInIdle: false,
@@ -313,6 +324,37 @@ function sanitizeThemeSettings(
       typeof parsed.modules?.translate === 'boolean'
         ? parsed.modules.translate
         : DEFAULT_THEME_SETTINGS.modules.translate,
+    qr:
+      typeof parsed.modules?.qr === 'boolean'
+        ? parsed.modules.qr
+        : DEFAULT_THEME_SETTINGS.modules.qr,
+    calc:
+      typeof parsed.modules?.calc === 'boolean'
+        ? parsed.modules.calc
+        : DEFAULT_THEME_SETTINGS.modules.calc,
+  };
+
+  const quickTiles: QuickTilesPreferences = {
+    wifi:
+      typeof parsed.quickTiles?.wifi === 'boolean'
+        ? parsed.quickTiles.wifi
+        : DEFAULT_THEME_SETTINGS.quickTiles.wifi,
+    bluetooth:
+      typeof parsed.quickTiles?.bluetooth === 'boolean'
+        ? parsed.quickTiles.bluetooth
+        : DEFAULT_THEME_SETTINGS.quickTiles.bluetooth,
+    focus:
+      typeof parsed.quickTiles?.focus === 'boolean'
+        ? parsed.quickTiles.focus
+        : DEFAULT_THEME_SETTINGS.quickTiles.focus,
+    capture:
+      typeof parsed.quickTiles?.capture === 'boolean'
+        ? parsed.quickTiles.capture
+        : DEFAULT_THEME_SETTINGS.quickTiles.capture,
+    media:
+      typeof parsed.quickTiles?.media === 'boolean'
+        ? parsed.quickTiles.media
+        : DEFAULT_THEME_SETTINGS.quickTiles.media,
   };
 
   const shortcuts: ShortcutConfig = {
@@ -439,6 +481,7 @@ function sanitizeThemeSettings(
         ? parsed.adzanCustomName
         : '',
     modules,
+    quickTiles,
     windowsNotificationsEnabled:
       typeof parsed.windowsNotificationsEnabled === 'boolean'
         ? parsed.windowsNotificationsEnabled
@@ -530,18 +573,25 @@ export function useThemeSettings() {
   // Listen for authoritative updates from the other Electron window (SettingsWindow <-> NotchWindow)
   useEffect(() => {
     if (window.dragonland) {
+      let active = true;
       void window.dragonland.getLatestSettings().then((remote) => {
-        if (!remote) return;
+        if (!active || !remote) return;
         skipSyncRef.current = true;
         hasMountedRef.current = true;
         setSettings(sanitizeThemeSettings(remote));
       });
 
-      return window.dragonland.onSettingsUpdated((incoming) => {
+      const unsubscribe = window.dragonland.onSettingsUpdated((incoming) => {
+        if (!active) return;
         skipSyncRef.current = true;
         hasMountedRef.current = true;
         setSettings(sanitizeThemeSettings(incoming));
       });
+
+      return () => {
+        active = false;
+        unsubscribe();
+      };
     }
 
     const onStorage = (e: StorageEvent) => {
@@ -725,6 +775,16 @@ export function useThemeSettings() {
       ...(id === 'prayer' ? { prayerEnabled: enabled } : {}),
       modules: {
         ...prev.modules,
+        [id]: enabled,
+      },
+    }));
+  }, []);
+
+  const setQuickTileEnabled = useCallback((id: QuickTileId, enabled: boolean) => {
+    setSettings((prev) => ({
+      ...prev,
+      quickTiles: {
+        ...prev.quickTiles,
         [id]: enabled,
       },
     }));
@@ -1018,6 +1078,7 @@ export function useThemeSettings() {
     setSatelliteEnabled,
     setPrayerEnabled,
     setModuleEnabled,
+    setQuickTileEnabled,
     setPrayerCity,
     setAdzanAudioEnabled,
     setAdzanVolume,

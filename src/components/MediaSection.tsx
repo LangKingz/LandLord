@@ -69,6 +69,12 @@ function useDominantAlbumColors(
 
         ctx.drawImage(img, 0, 0, 16, 16);
         const { data } = ctx.getImageData(0, 0, 16, 16);
+        // Release temporary canvas & decoded image backing store immediately
+        canvas.width = 0;
+        canvas.height = 0;
+        img.onload = null;
+        img.onerror = null;
+        img.src = '';
 
         let rLeft = 0;
         let gLeft = 0;
@@ -143,6 +149,9 @@ function useDominantAlbumColors(
     img.src = albumArt;
     return () => {
       cancelled = true;
+      img.onload = null;
+      img.onerror = null;
+      img.src = '';
     };
   }, [albumArt, fallbackRgb]);
 

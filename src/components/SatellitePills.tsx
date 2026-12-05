@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { memo, useState } from 'react';
 import { motion } from 'framer-motion';
 import { Bell, Timer, Wifi, WifiOff } from 'lucide-react';
 import { SatelliteId, SystemTelemetryPayload } from '../types/dragonland';
@@ -26,7 +26,7 @@ export interface SatellitePillProps {
   onClickReminder?: () => void;
 }
 
-export const SatellitePill: React.FC<SatellitePillProps> = ({
+export const SatellitePill: React.FC<SatellitePillProps> = memo(({
   id,
   registerRef,
   background,
@@ -188,4 +188,4 @@ export const SatellitePill: React.FC<SatellitePillProps> = ({
       )}
     </motion.div>
   );
-};
+});
